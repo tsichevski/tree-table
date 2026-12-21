@@ -5,34 +5,58 @@
 //! G_DEBUG=fatal-criticals cargo run --example demo
 //! ```
 //!
-//! What this demo exercises:
-//! - Switching live between `TableMode::Tree` (hierarchical sample nodes) and
-//!   `TableMode::Flat` (single-level table rows) using identical `ColumnSpec`
-//!   definitions.
-//! - Opening the column-chooser popover via a toolbar `gtk::MenuButton` wired
-//!   to [`tree_table::build_column_picker`].
-//! - Capturing and restoring [`TableConfig`] snapshots (`Snapshot`, `Reset`,
-//!   and `Restore`) including testing a tampered config that attempts to move
-//!   and hide pinned column `0`.
-//! - Inspecting the currently selected item via `TreeTable::selected_item`.
+//! Setting `G_DEBUG=fatal-criticals` turns any GLib/GTK warning or critical
+//! (such as an invalid GObject cast or re-entrant signal mutation) into an
+//! immediate abort during interactive testing.
+//!
+//! # Learning Walkthrough
+//!
+//! 1. **GObject row model ([`DemoItem`])**: `gio::ListStore`,
+//!    `gtk::PropertyExpression`, `gtk::StringSorter`, and `gtk::NumericSorter`
+//!    all operate on `glib::Object` properties. Subclassing `glib::Object` via
+//!    `mod imp` + `glib::wrapper!` exposes `name`, `kind`, `size`, and `notes`
+//!    to GTK sorters while storing an optional child `gio::ListStore` directly
+//!    in Rust interior mutability (`RefCell`).
+//! 2. **Shared [`ColumnSpec`] definitions ([`demo_columns`])**: The exact same
+//!    columns drive both `TableMode::Tree` and `TableMode::Flat`. Note how each
+//!    binder closure annotates `item: &DemoItem` so `rustc` resolves the
+//!    generic parameter `T` immediately.
+//! 3. **Mode & selection switching (`build_ui`)**: Toggling between Tree and
+//!    Flat modes or Single and Multi selection builds a fresh
+//!    `TreeTable<DemoItem>`, replaces the child inside `gtk::ScrolledWindow`,
+//!    attaches a fresh [`build_column_picker`] popover to the toolbar
+//!    `gtk::MenuButton`, and wires `connect_selection_changed`.
+//! 4. **Config snapshot & tampered restore**: Clicking `Restore` before saving
+//!    a snapshot applies a deliberately tampered `TableConfig` that tries to
+//!    hide `"name"` and place it last—showing that column `0` stays pinned in
+//!    `Tree` mode and moves/hides freely in `Flat` mode.
 
 use std::cell::RefCell;
 use std::rc::Rc;
 
 use gtk::{gio, glib, prelude::*, subclass::prelude::*};
-use tree_table::{ColumnSpec, TableConfig, TableMode, TreeTable, build_column_picker};
+use tree_table::{
+    ColumnSpec, SelectionMode, TableConfig, TableMode, TreeTable, build_column_picker,
+};
 
+/// Private GObject implementation module (`glib::object_subclass` convention).
 mod imp {
     use super::*;
     use std::cell::Cell;
     use std::sync::OnceLock;
 
+    /// Backing storage for [`super::DemoItem`].
     #[derive(Default)]
     pub struct DemoItem {
+        /// Display name shown in primary column `0`.
         pub name: RefCell<String>,
+        /// Category string shown in the `Kind` column.
         pub kind: RefCell<String>,
+        /// Numeric byte size sorted with `gtk::NumericSorter`.
         pub size: Cell<u64>,
+        /// Optional description shown when the `Notes` column is enabled.
         pub notes: RefCell<String>,
+        /// Child store for branch rows in tree mode (`None` for leaf rows).
         pub children: RefCell<Option<gio::ListStore>>,
     }
 
@@ -91,6 +115,8 @@ glib::wrapper! {
 }
 
 impl DemoItem {
+    /// Constructs a `DemoItem` via GObject property builder and attaches an
+    /// optional child `gio::ListStore`.
     fn new(
         name: &str,
         kind: &str,
@@ -129,6 +155,7 @@ impl DemoItem {
     }
 }
 
+/// Builds a two-level directory tree for `TableMode::Tree`.
 fn build_tree_store() -> gio::ListStore {
     let src_children = gio::ListStore::new::<DemoItem>();
     src_children.append(&DemoItem::new("widget.rs", "Rust source", 11_420, "TreeTable controller", None));
@@ -146,6 +173,7 @@ fn build_tree_store() -> gio::ListStore {
     root
 }
 
+/// Builds a single-level store for `TableMode::Flat`.
 fn build_flat_store() -> gio::ListStore {
     let root = gio::ListStore::new::<DemoItem>();
     root.append(&DemoItem::new("widget.rs", "Rust source", 11_420, "TreeTable controller", None));
@@ -157,16 +185,20 @@ fn build_flat_store() -> gio::ListStore {
     root
 }
 
+/// Creates a `gtk::StringSorter` reading string property `prop` from `DemoItem`.
 fn string_sorter(prop: &str) -> gtk::StringSorter {
     let expr = gtk::PropertyExpression::new(DemoItem::static_type(), gtk::Expression::NONE, prop);
     gtk::StringSorter::new(Some(expr))
 }
 
+/// Creates a `gtk::NumericSorter` reading `u64` property `prop` from `DemoItem`.
 fn u64_sorter(prop: &str) -> gtk::NumericSorter {
     let expr = gtk::PropertyExpression::new(DemoItem::static_type(), gtk::Expression::NONE, prop);
     gtk::NumericSorter::new(Some(expr))
 }
 
+/// Creates an ellipsized label cell widget so columns can be resized narrower
+/// than their longest text string.
 fn make_label(xalign: f32) -> gtk::Widget {
     gtk::Label::builder()
         .xalign(xalign)
@@ -176,14 +208,13 @@ fn make_label(xalign: f32) -> gtk::Widget {
 }
 
 /// Returns identical column definitions for both `Tree` and `Flat` modes.
-/// Index `0` (`"name"`) becomes the fixed primary column.
 fn demo_columns() -> Vec<ColumnSpec<DemoItem>> {
     vec![
         ColumnSpec::new(
             "name",
             "Name",
             || make_label(0.0),
-            |w, item| {
+            |w, item: &DemoItem| {
                 if let Some(label) = w.downcast_ref::<gtk::Label>() {
                     label.set_label(&item.name());
                 }
@@ -195,7 +226,7 @@ fn demo_columns() -> Vec<ColumnSpec<DemoItem>> {
             "kind",
             "Kind",
             || make_label(0.0),
-            |w, item| {
+            |w, item: &DemoItem| {
                 if let Some(label) = w.downcast_ref::<gtk::Label>() {
                     label.set_label(&item.kind());
                 }
@@ -206,7 +237,7 @@ fn demo_columns() -> Vec<ColumnSpec<DemoItem>> {
             "size",
             "Size (B)",
             || make_label(1.0),
-            |w, item| {
+            |w, item: &DemoItem| {
                 if let Some(label) = w.downcast_ref::<gtk::Label>() {
                     label.set_label(&item.size().to_string());
                 }
@@ -217,7 +248,7 @@ fn demo_columns() -> Vec<ColumnSpec<DemoItem>> {
             "notes",
             "Notes",
             || make_label(0.0),
-            |w, item| {
+            |w, item: &DemoItem| {
                 if let Some(label) = w.downcast_ref::<gtk::Label>() {
                     label.set_label(&item.notes());
                 }
@@ -242,19 +273,25 @@ fn default_config() -> TableConfig {
     }
 }
 
-fn create_table(tree_mode: bool) -> TreeTable<DemoItem> {
+fn create_table(tree_mode: bool, selection_mode: SelectionMode) -> TreeTable<DemoItem> {
     if tree_mode {
         let mode = TableMode::Tree {
             children: Box::new(|item: &DemoItem| item.children().map(|store| store.upcast())),
         };
-        TreeTable::new(build_tree_store(), mode, demo_columns())
+        TreeTable::with_selection(build_tree_store(), mode, selection_mode, demo_columns())
     } else {
-        TreeTable::new(build_flat_store(), TableMode::Flat, demo_columns())
+        TreeTable::with_selection(
+            build_flat_store(),
+            TableMode::Flat,
+            selection_mode,
+            demo_columns(),
+        )
     }
 }
 
 fn build_ui(app: &gtk::Application) {
-    let active_table: Rc<RefCell<TreeTable<DemoItem>>> = Rc::new(RefCell::new(create_table(true)));
+    let active_table: Rc<RefCell<TreeTable<DemoItem>>> =
+        Rc::new(RefCell::new(create_table(true, SelectionMode::Multi)));
     let saved_config: Rc<RefCell<Option<TableConfig>>> = Rc::new(RefCell::new(None));
 
     let scroller = gtk::ScrolledWindow::builder()
@@ -269,7 +306,7 @@ fn build_ui(app: &gtk::Application) {
         .margin_end(8)
         .margin_top(4)
         .margin_bottom(4)
-        .label("Ready (Tree mode)")
+        .label("Ready (Tree mode, Multi selection)")
         .build();
 
     let columns_btn = gtk::MenuButton::builder()
@@ -277,10 +314,7 @@ fn build_ui(app: &gtk::Application) {
         .popover(&build_column_picker(&active_table.borrow()))
         .build();
 
-    let mode_toggle = gtk::ToggleButton::builder()
-        .label("Flat Mode")
-        .build();
-
+    let mode_toggle = gtk::ToggleButton::builder().label("Flat Mode").build();
     let snapshot_btn = gtk::Button::builder().label("Snapshot").build();
     let reset_btn = gtk::Button::builder().label("Reset").build();
     let restore_btn = gtk::Button::builder().label("Restore").build();
@@ -290,13 +324,21 @@ fn build_ui(app: &gtk::Application) {
         move |table: &TreeTable<DemoItem>| {
             let table_clone = table.clone();
             let status_clone = status.clone();
-            table.selection().connect_selected_item_notify(move |_| {
-                let text = match table_clone.selected_item() {
-                    Some(item) => format!("Selected: {} ({}, {} B)", item.name(), item.kind(), item.size()),
-                    None => "Selected: none".to_owned(),
-                };
-                status_clone.set_label(&text);
-            });
+            table
+                .selection()
+                .connect_selection_changed(move |_, _, _| {
+                    let names: Vec<String> = table_clone
+                        .selected_items()
+                        .into_iter()
+                        .map(|item| item.name())
+                        .collect();
+                    let text = if names.is_empty() {
+                        "Selected: none".to_owned()
+                    } else {
+                        format!("Selected ({}): {}", names.len(), names.join(", "))
+                    };
+                    status_clone.set_label(&text);
+                });
         }
     };
     wire_selection(&active_table.borrow());
@@ -308,15 +350,15 @@ fn build_ui(app: &gtk::Application) {
         let status = status.clone();
         mode_toggle.connect_toggled(move |btn| {
             let use_flat = btn.is_active();
-            let next = create_table(!use_flat);
+            let next = create_table(!use_flat, SelectionMode::Multi);
             scroller.set_child(Some(next.widget()));
             columns_btn.set_popover(Some(&build_column_picker(&next)));
             wire_selection(&next);
             *active_table.borrow_mut() = next;
             status.set_label(if use_flat {
-                "Switched to Flat mode"
+                "Switched to Flat mode (column 0 unlocked)"
             } else {
-                "Switched to Tree mode"
+                "Switched to Tree mode (column 0 pinned)"
             });
         });
     }
@@ -350,7 +392,6 @@ fn build_ui(app: &gtk::Application) {
                 active_table.borrow().apply_config(cfg);
                 status.set_label("Restored saved snapshot");
             } else {
-                // Demonstrate index-0 protection against a tampered config.
                 let tampered = TableConfig {
                     column_order: vec!["size".to_owned(), "notes".to_owned(), "name".to_owned()],
                     hidden_columns: vec!["name".to_owned()],
@@ -358,7 +399,7 @@ fn build_ui(app: &gtk::Application) {
                     sort_ascending: false,
                 };
                 active_table.borrow().apply_config(&tampered);
-                status.set_label("Applied tampered config (column 0 stayed pinned and visible)");
+                status.set_label("Applied tampered config");
             }
         });
     }

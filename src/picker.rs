@@ -1,4 +1,4 @@
-//! Column-chooser popover for visibility toggles and secondary column ordering.
+//! Column-chooser popover for visibility toggles and column ordering.
 //!
 //! # Design Notes
 //!
@@ -6,36 +6,22 @@
 //! (via `menu_button.set_popover(Some(&popover))`) or opened on demand from a
 //! header context menu:
 //!
-//! - **Pinned column (`index 0`)**: Rendered checked and insensitive
-//!   (`set_sensitive(false)`) so the user can see that the primary column
-//!   exists and is intentionally locked rather than missing.
-//! - **Secondary columns (`1..`)**: Each row pairs a `gtk::CheckButton`
-//!   (bound to [`TreeTable::set_column_visible`]) with `Up` / `Down` buttons
-//!   calling [`TreeTable::move_column`], where targets are always clamped to
-//!   `>= 1`.
+//! - **In `Tree` mode**: Column `0` is pinned, so its toggle is checked and
+//!   insensitive (`set_sensitive(false)`), and secondary columns (`1..`) can
+//!   move within `1..total`.
+//! - **In `Flat` mode**: No column is pinned, so every column (including index
+//!   `0`) has an active visibility checkbox and can move across `0..total`.
 //! - **Live rebuild on `map`**: Populating the popover inside `connect_map`
 //!   ensures the list always reflects the current visual column order even if
 //!   the user previously reordered columns by dragging headers or called
 //!   [`TreeTable::apply_config`].
-//! - **Avoiding reference cycles**: Closures attached to popover child widgets
-//!   clone [`TreeTable`] (which holds cheap GObject/Rc handles) and rebuild
-//!   the box contents cleanly without leaking stale rows across openings.
 
 use gtk::{glib, prelude::*};
 
 use crate::widget::TreeTable;
 
 /// Builds a `gtk::Popover` that lets users toggle visibility and reorder
-/// secondary columns (`1..`) on `table`.
-///
-/// The popover refreshes its rows every time it is mapped (opened), so it stays
-/// synchronized with header drag-and-drop and programmatic
-/// [`TreeTable::apply_config`] calls.
-///
-/// # Example Usage
-///
-/// Attach the returned popover directly to a `gtk::MenuButton`:
-/// `button.set_popover(Some(&build_column_picker(&table)));`
+/// unlocked columns on `table`.
 pub fn build_column_picker<T: glib::object::IsA<glib::Object>>(
     table: &TreeTable<T>,
 ) -> gtk::Popover {
@@ -71,6 +57,7 @@ fn populate_picker_rows<T: glib::object::IsA<glib::Object>>(
 
     let entries = table.column_entries();
     let total = entries.len();
+    let min_index: usize = usize::from(table.has_pinned_column());
 
     for (idx, entry) in entries.into_iter().enumerate() {
         let row = gtk::Box::builder()
@@ -85,7 +72,7 @@ fn populate_picker_rows<T: glib::object::IsA<glib::Object>>(
             .build();
 
         if entry.pinned {
-            // Keep the primary column visible in the picker so users understand
+            // In Tree mode, keep column 0 visible in the picker so users see
             // why it cannot be hidden or moved below secondary columns.
             toggle.set_active(true);
             toggle.set_sensitive(false);
@@ -101,13 +88,11 @@ fn populate_picker_rows<T: glib::object::IsA<glib::Object>>(
         });
         row.append(&toggle);
 
-        // Secondary columns occupy indices `1..total`, so index `1` cannot move
-        // further up (index `0` belongs to the pinned column) and `total - 1`
-        // cannot move further down.
+        // When Tree mode pins index 0, `min_index` is 1; in Flat mode it is 0.
         let up_btn = gtk::Button::builder()
             .icon_name("go-up-symbolic")
             .tooltip_text("Move column left")
-            .sensitive(idx > 1)
+            .sensitive(idx > min_index)
             .build();
         let down_btn = gtk::Button::builder()
             .icon_name("go-down-symbolic")
@@ -119,7 +104,7 @@ fn populate_picker_rows<T: glib::object::IsA<glib::Object>>(
         let container_up = container.clone();
         let id_up = entry.id.clone();
         up_btn.connect_clicked(move |_| {
-            let target = (idx as u32).saturating_sub(1).max(1);
+            let target = (idx as u32).saturating_sub(1).max(min_index as u32);
             table_up.move_column(&id_up, target);
             populate_picker_rows(&container_up, &table_up);
         });

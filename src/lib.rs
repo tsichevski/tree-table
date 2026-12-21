@@ -14,19 +14,22 @@
 //!   sort siblings within each parent branch rather than flattening the tree.
 //! - Unwrapping `gtk::TreeListRow` inside every column's cell factory while
 //!   keeping cell binders agnostic to `Flat` vs `Tree` mode.
-//! - Keeping the primary column (`index 0`) permanently pinned against header
-//!   dragging, programmatic removal, hiding, and tampered saved configs.
+//! - Keeping the primary column (`index 0`) permanently pinned in `Tree` mode
+//!   against header dragging, programmatic removal, hiding, and tampered saved
+//!   configs while leaving all columns unlocked in `Flat` mode.
+//! - Supporting both `Single` and `Multi` row selection behind a uniform
+//!   `gtk::SelectionModel` handle.
 //!
 //! # Module Map
 //!
-//! - [`spec`]: Declarative inputs ([`TableMode`], [`ColumnSpec`]) and the
-//!   serializable layout snapshot ([`TableConfig`]).
+//! - [`spec`]: Declarative inputs ([`TableMode`], [`SelectionMode`],
+//!   [`ColumnSpec`]) and the serializable layout snapshot ([`TableConfig`]).
 //! - [`model`]: List-model and sorter pipeline wiring plus row unwrapping
 //!   ([`extract_row`], [`extract_item`], [`bind_model`]).
 //! - [`pin`]: Runtime invariant keeping column `0` visible and at index `0`
-//!   ([`PinnedColumn`]).
+//!   in `Tree` mode ([`PinnedColumn`]).
 //! - [`picker`]: Popover UI ([`build_column_picker`]) for toggling visibility
-//!   and moving secondary columns (`1..`) while showing column `0` locked.
+//!   and moving unlocked columns.
 //! - [`widget`]: High-level [`TreeTable`] controller and pure layout
 //!   normalization helpers ([`NormalizedLayout`], [`normalize_layout`]).
 //!
@@ -45,5 +48,7 @@ pub mod widget;
 
 pub use picker::build_column_picker;
 pub use pin::PinnedColumn;
-pub use spec::{BindCellFn, ChildrenFn, ColumnSpec, MakeCellFn, TableConfig, TableMode};
+pub use spec::{
+    BindCellFn, ChildrenFn, ColumnSpec, MakeCellFn, SelectionMode, TableConfig, TableMode,
+};
 pub use widget::{NormalizedLayout, TreeTable, normalize_layout};

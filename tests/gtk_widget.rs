@@ -1,10 +1,10 @@
-//! Headless GTK Integration Tests (`tests/` + `xvfb-run`).
+//! Headless GTK integration tests for `tree-table`.
 //!
 //! GTK 4 requires main-thread initialization (`gtk::init()`) and rejects
-//! initializing GTK on multiple parallel test threads. Configure this
-//! integration test binary with `harness = false` in `Cargo.toml` so
-//! everything executes on the main thread, and drain pending
-//! `glib::idle_add_local_once` callbacks using
+//! initializing GTK on multiple parallel test threads. Put GTK widget tests in
+//! a dedicated integration test binary with `harness = false` (in `Cargo.toml`)
+//! or pass `--test-threads=1` so everything executes on the main thread, and
+//! drain pending `glib::idle_add_local_once` callbacks using
 //! `glib::MainContext::default().iteration(false)`:
 //!
 //! ```toml
@@ -16,21 +16,14 @@
 //! ```bash
 //! G_DEBUG=fatal-criticals xvfb-run -a cargo test --test gtk_widget
 //! ```
-//!
-//! Covered widget invariants:
-//! - `Flat` vs `Tree` model pipeline and `extract_item` unwrapping.
-//! - Per-level sorting in `Tree` mode via `gtk::TreeListRowSorter`.
-//! - Index-`0` pin enforcement across reordering, removal, and visibility.
-//! - Live store mutations, empty branches (`0 -> 2 -> 0`), and empty roots.
 
 use std::cell::RefCell;
+use std::sync::OnceLock;
 
 use gtk::{gio, glib, prelude::*, subclass::prelude::*};
-use tree_table::{
-    model::{bind_model, extract_item},
-    pin::PinnedColumn,
-    spec::TableMode,
-};
+use tree_table::model::{bind_model, extract_item};
+use tree_table::pin::PinnedColumn;
+use tree_table::{ColumnSpec, SelectionMode, TableConfig, TableMode, TreeTable};
 
 mod imp {
     use super::*;
@@ -49,7 +42,6 @@ mod imp {
 
     impl ObjectImpl for TestNode {
         fn properties() -> &'static [glib::ParamSpec] {
-            use std::sync::OnceLock;
             static PROPERTIES: OnceLock<Vec<glib::ParamSpec>> = OnceLock::new();
             PROPERTIES.get_or_init(|| vec![glib::ParamSpecString::builder("name").build()])
         }
@@ -78,9 +70,9 @@ glib::wrapper! {
 
 impl TestNode {
     fn new(name: &str, children: Option<gio::ListStore>) -> Self {
-        let node: Self = glib::Object::builder().property("name", name).build();
-        *node.imp().children.borrow_mut() = children;
-        node
+        let obj: Self = glib::Object::builder().property("name", name).build();
+        *obj.imp().children.borrow_mut() = children;
+        obj
     }
 
     fn name(&self) -> String {
@@ -92,65 +84,89 @@ impl TestNode {
     }
 }
 
-fn drain_main_context() {
+fn drain_idle() {
     let ctx = glib::MainContext::default();
     while ctx.iteration(false) {}
 }
 
-fn make_name_sorter() -> gtk::StringSorter {
+fn model_item(model: &impl IsA<gio::ListModel>, pos: u32) -> Option<glib::Object> {
+    gio::prelude::ListModelExt::item(model.as_ref(), pos)
+}
+
+fn make_name_column() -> gtk::ColumnViewColumn {
     let expr = gtk::PropertyExpression::new(TestNode::static_type(), gtk::Expression::NONE, "name");
-    gtk::StringSorter::new(Some(expr))
-}
-
-fn make_test_view() -> (gtk::ColumnView, gtk::ColumnViewColumn, gtk::ColumnViewColumn, PinnedColumn) {
-    let view = gtk::ColumnView::builder().reorderable(true).build();
-    let pinned_col = gtk::ColumnViewColumn::builder()
+    let sorter = gtk::StringSorter::new(Some(expr));
+    gtk::ColumnViewColumn::builder()
         .title("Name")
-        .sorter(&make_name_sorter())
-        .build();
-    let second_col = gtk::ColumnViewColumn::builder().title("Kind").build();
-    let third_col = gtk::ColumnViewColumn::builder().title("Extra").build();
-
-    view.append_column(&pinned_col);
-    view.append_column(&second_col);
-    view.append_column(&third_col);
-
-    let pin = PinnedColumn::install(&view, "name", pinned_col.clone());
-    (view, pinned_col, second_col, pin)
+        .sorter(&sorter)
+        .build()
 }
 
-fn test_flat_and_tree_extract_item() {
-    let (flat_view, _, _, _) = make_test_view();
-    let flat_root = gio::ListStore::new::<TestNode>();
-    flat_root.append(&TestNode::new("Alpha", None));
-    let flat_sel = bind_model::<TestNode>(&flat_view, flat_root, TableMode::Flat);
-    let flat_obj = flat_sel.item(0).expect("flat row 0 must exist");
-    assert_eq!(extract_item::<TestNode>(&flat_obj).map(|n| n.name()).as_deref(), Some("Alpha"));
+fn make_specs() -> Vec<ColumnSpec<TestNode>> {
+    let name_expr =
+        gtk::PropertyExpression::new(TestNode::static_type(), gtk::Expression::NONE, "name");
+    vec![
+        ColumnSpec::new(
+            "name",
+            "Name",
+            || gtk::Label::new(None).upcast(),
+            |w, node: &TestNode| {
+                if let Some(label) = w.downcast_ref::<gtk::Label>() {
+                    label.set_label(&node.name());
+                }
+            },
+        )
+        .sorter(gtk::StringSorter::new(Some(name_expr))),
+        ColumnSpec::new(
+            "extra",
+            "Extra",
+            || gtk::Label::new(None).upcast(),
+            |_, _: &TestNode| {},
+        ),
+    ]
+}
 
-    let (tree_view, _, _, _) = make_test_view();
+fn test_flat_vs_tree_extraction() {
+    let flat_root = gio::ListStore::new::<TestNode>();
+    flat_root.append(&TestNode::new("alpha", None));
+    let flat_view = gtk::ColumnView::new(None::<gtk::SelectionModel>);
+    let flat_sel = bind_model::<TestNode>(
+        &flat_view,
+        flat_root,
+        TableMode::Flat,
+        SelectionMode::Single,
+    );
+    let raw_flat = model_item(&flat_sel, 0).expect("flat item 0");
+    assert_eq!(extract_item::<TestNode>(&raw_flat).unwrap().name(), "alpha");
+
     let tree_root = gio::ListStore::new::<TestNode>();
-    tree_root.append(&TestNode::new("Root", None));
+    tree_root.append(&TestNode::new("root", None));
+    let tree_view = gtk::ColumnView::new(None::<gtk::SelectionModel>);
     let tree_sel = bind_model::<TestNode>(
         &tree_view,
         tree_root,
         TableMode::Tree {
             children: Box::new(|node| node.children().map(|s| s.upcast())),
         },
+        SelectionMode::Single,
     );
-    let tree_obj = tree_sel.item(0).expect("tree row 0 must exist");
-    assert!(tree_obj.is::<gtk::TreeListRow>());
-    assert_eq!(extract_item::<TestNode>(&tree_obj).map(|n| n.name()).as_deref(), Some("Root"));
+    let raw_tree = model_item(&tree_sel, 0).expect("tree item 0");
+    assert!(raw_tree.is::<gtk::TreeListRow>());
+    assert_eq!(extract_item::<TestNode>(&raw_tree).unwrap().name(), "root");
 }
 
-fn test_tree_per_level_sorting() {
-    let (view, pinned_col, _, _) = make_test_view();
-    let children_b = gio::ListStore::new::<TestNode>();
-    children_b.append(&TestNode::new("z-leaf", None));
-    children_b.append(&TestNode::new("a-leaf", None));
+fn test_per_level_tree_sorting() {
+    let b_children = gio::ListStore::new::<TestNode>();
+    b_children.append(&TestNode::new("z_child", None));
+    b_children.append(&TestNode::new("a_child", None));
 
     let root = gio::ListStore::new::<TestNode>();
-    root.append(&TestNode::new("B-parent", Some(children_b)));
-    root.append(&TestNode::new("A-parent", None));
+    root.append(&TestNode::new("zeta", None));
+    root.append(&TestNode::new("beta", Some(b_children)));
+
+    let view = gtk::ColumnView::new(None::<gtk::SelectionModel>);
+    let name_col = make_name_column();
+    view.append_column(&name_col);
 
     let selection = bind_model::<TestNode>(
         &view,
@@ -158,108 +174,149 @@ fn test_tree_per_level_sorting() {
         TableMode::Tree {
             children: Box::new(|node| node.children().map(|s| s.upcast())),
         },
+        SelectionMode::Single,
     );
 
-    view.sort_by_column(Some(&pinned_col), gtk::SortType::Ascending);
-    drain_main_context();
+    view.sort_by_column(Some(&name_col), gtk::SortType::Ascending);
+    drain_idle();
 
-    let first_root = selection
-        .item(0)
-        .and_then(|o| extract_item::<TestNode>(&o))
-        .expect("first root must exist");
-    let second_row = selection
-        .item(1)
+    let first_row = model_item(&selection, 0)
         .and_downcast::<gtk::TreeListRow>()
-        .expect("second root row must exist");
-    assert_eq!(first_root.name(), "A-parent");
+        .expect("row 0");
     assert_eq!(
-        second_row.item().and_downcast::<TestNode>().map(|n| n.name()).as_deref(),
-        Some("B-parent")
+        extract_item::<TestNode>(first_row.upcast_ref::<glib::Object>())
+            .unwrap()
+            .name(),
+        "beta"
     );
 
-    second_row.set_expanded(true);
-    drain_main_context();
+    first_row.set_expanded(true);
+    drain_idle();
 
-    let first_child = selection
-        .item(2)
-        .and_then(|o| extract_item::<TestNode>(&o))
-        .expect("first child must exist");
-    let second_child = selection
-        .item(3)
-        .and_then(|o| extract_item::<TestNode>(&o))
-        .expect("second child must exist");
-    assert_eq!(first_child.name(), "a-leaf");
-    assert_eq!(second_child.name(), "z-leaf");
+    let first_child = model_item(&selection, 1).expect("expanded child 0");
+    let second_child = model_item(&selection, 2).expect("expanded child 1");
+    assert_eq!(extract_item::<TestNode>(&first_child).unwrap().name(), "a_child");
+    assert_eq!(extract_item::<TestNode>(&second_child).unwrap().name(), "z_child");
 }
 
 fn test_index_zero_pin_enforcement() {
-    let (view, pinned_col, second_col, pin) = make_test_view();
-    let cols = view.columns();
+    let view = gtk::ColumnView::builder().reorderable(true).build();
+    let pinned_col = gtk::ColumnViewColumn::builder().title("Pinned").build();
+    let col_a = gtk::ColumnViewColumn::builder().title("A").build();
+    let col_b = gtk::ColumnViewColumn::builder().title("B").build();
 
-    // Move pinned column right.
+    view.append_column(&pinned_col);
+    view.append_column(&col_a);
+    view.append_column(&col_b);
+
+    let pin = PinnedColumn::install(&view, "pinned", pinned_col.clone());
+    assert_eq!(pin.clamp_target_index(0), 1);
+    assert_eq!(pin.clamp_target_index(2), 2);
+
     view.insert_column(2, &pinned_col);
-    drain_main_context();
-    assert_eq!(cols.item(0).and_downcast::<gtk::ColumnViewColumn>(), Some(pinned_col.clone()));
+    drain_idle();
+    assert_eq!(
+        view.columns().item(0).and_downcast::<gtk::ColumnViewColumn>(),
+        Some(pinned_col.clone())
+    );
 
-    // Move secondary column ahead of index 0.
-    view.insert_column(0, &second_col);
-    drain_main_context();
-    assert_eq!(cols.item(0).and_downcast::<gtk::ColumnViewColumn>(), Some(pinned_col.clone()));
+    view.insert_column(0, &col_b);
+    drain_idle();
+    assert_eq!(
+        view.columns().item(0).and_downcast::<gtk::ColumnViewColumn>(),
+        Some(pinned_col.clone())
+    );
 
-    // Remove pinned column and ensure it is re-inserted at index 0.
     view.remove_column(&pinned_col);
-    drain_main_context();
-    assert_eq!(cols.item(0).and_downcast::<gtk::ColumnViewColumn>(), Some(pinned_col.clone()));
+    drain_idle();
+    assert_eq!(
+        view.columns().item(0).and_downcast::<gtk::ColumnViewColumn>(),
+        Some(pinned_col.clone())
+    );
 
-    // Attempt to hide pinned column.
     pinned_col.set_visible(false);
     assert!(pinned_col.is_visible());
-    assert_eq!(pin.clamp_target_index(0), 1);
+}
+
+fn test_flat_column_zero_unlocked_and_multi_selection() {
+    let root = gio::ListStore::new::<TestNode>();
+    root.append(&TestNode::new("one", None));
+    root.append(&TestNode::new("two", None));
+    root.append(&TestNode::new("three", None));
+
+    let table = TreeTable::with_selection(
+        root,
+        TableMode::Flat,
+        SelectionMode::Multi,
+        make_specs(),
+    );
+    assert!(!table.has_pinned_column());
+
+    table.apply_config(&TableConfig {
+        column_order: vec!["extra".to_owned(), "name".to_owned()],
+        hidden_columns: vec!["name".to_owned()],
+        sort_column: None,
+        sort_ascending: true,
+    });
+    let entries = table.column_entries();
+    assert_eq!(entries[0].id, "extra");
+    assert_eq!(entries[1].id, "name");
+    assert!(!entries[1].visible);
+
+    table.selection().select_item(0, false);
+    table.selection().select_item(2, false);
+    let selected_names: Vec<String> = table
+        .selected_items()
+        .into_iter()
+        .map(|node| node.name())
+        .collect();
+    assert_eq!(selected_names, vec!["one", "three"]);
+    assert_eq!(table.selected_item().unwrap().name(), "one");
 }
 
 fn test_live_store_mutations_and_empty_branches() {
-    let (view, _, _, _) = make_test_view();
-    let branch_store = gio::ListStore::new::<TestNode>();
+    let children = gio::ListStore::new::<TestNode>();
+    let branch = TestNode::new("branch", Some(children.clone()));
     let root = gio::ListStore::new::<TestNode>();
-    root.append(&TestNode::new("Branch", Some(branch_store.clone())));
+    root.append(&branch);
 
+    let view = gtk::ColumnView::new(None::<gtk::SelectionModel>);
     let selection = bind_model::<TestNode>(
         &view,
         root.clone(),
         TableMode::Tree {
             children: Box::new(|node| node.children().map(|s| s.upcast())),
         },
+        SelectionMode::Single,
     );
 
-    let branch_row = selection
-        .item(0)
+    let row = model_item(&selection, 0)
         .and_downcast::<gtk::TreeListRow>()
-        .expect("branch row must exist");
-    branch_row.set_expanded(true);
-    drain_main_context();
+        .expect("branch row");
+    row.set_expanded(true);
+    drain_idle();
     assert_eq!(selection.n_items(), 1);
 
-    // Transition 0 -> 2 -> 0 children.
-    branch_store.append(&TestNode::new("Child 1", None));
-    branch_store.append(&TestNode::new("Child 2", None));
-    drain_main_context();
+    children.append(&TestNode::new("c1", None));
+    children.append(&TestNode::new("c2", None));
+    drain_idle();
     assert_eq!(selection.n_items(), 3);
 
-    branch_store.remove_all();
-    drain_main_context();
+    children.remove_all();
+    drain_idle();
     assert_eq!(selection.n_items(), 1);
 
-    // Clear root store completely.
     root.remove_all();
-    drain_main_context();
+    drain_idle();
     assert_eq!(selection.n_items(), 0);
 }
 
 fn main() {
-    gtk::init().expect("failed to initialize GTK 4 (run under xvfb-run)");
-
-    test_flat_and_tree_extract_item();
-    test_tree_per_level_sorting();
+    gtk::init().expect("GTK initialization failed (run under xvfb-run)");
+    test_flat_vs_tree_extraction();
+    test_per_level_tree_sorting();
     test_index_zero_pin_enforcement();
+    test_flat_column_zero_unlocked_and_multi_selection();
     test_live_store_mutations_and_empty_branches();
+    println!("gtk_widget integration tests passed");
 }
