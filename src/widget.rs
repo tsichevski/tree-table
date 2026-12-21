@@ -47,14 +47,14 @@ use gtk::{gio, glib, prelude::*};
 
 use crate::model::{bind_model, extract_item, extract_row};
 use crate::pin::PinnedColumn;
-use crate::spec::{ColumnSpec, SelectionMode, TableConfig, TableMode};
+use crate::spec::{ColumnId, ColumnSpec, SelectionMode, TableConfig, TableMode};
 
 /// Lightweight snapshot of a single column's UI metadata for pickers or debug
 /// views.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ColumnEntry {
+pub struct ColumnEntry<Id: ColumnId = String> {
     /// Stable caller-assigned identifier from [`ColumnSpec::id`].
-    pub id: String,
+    pub id: Id,
     /// Header label displayed in the column and column chooser.
     pub title: String,
     /// Current visibility state (`true` unconditionally when `pinned` is `true`).
@@ -198,12 +198,11 @@ impl<T: glib::object::IsA<glib::Object>> TreeTable<T> {
         );
 
         let is_tree = matches!(mode, TableMode::Tree { .. });
-        let view = gtk::ColumnView::builder()
+        let view: gtk::ColumnView = gtk::ColumnView::builder()
             .reorderable(true)
             .show_row_separators(true)
             .show_column_separators(true)
             .build();
-
         let mut known_ids = Vec::with_capacity(columns.len());
         let mut by_id = HashMap::with_capacity(columns.len());
         let mut primary_spec: Option<(String, gtk::ColumnViewColumn)> = None;
@@ -428,9 +427,7 @@ impl<T: glib::object::IsA<glib::Object>> TreeTable<T> {
                 } else {
                     gtk::SortType::Descending
                 };
-                self.inner
-                    .view
-                    .sort_by_column(Some(&reg.column), order);
+                self.inner.view.sort_by_column(Some(&reg.column), order);
             }
             None => {
                 self.inner
@@ -557,7 +554,10 @@ mod tests {
 
         let plan = normalize_layout(Some("name"), &known, &cfg);
 
-        assert_eq!(plan.column_order, ids(&["name", "size", "kind", "modified"]));
+        assert_eq!(
+            plan.column_order,
+            ids(&["name", "size", "kind", "modified"])
+        );
         assert_eq!(plan.hidden_columns, HashSet::from(["kind".to_owned()]));
         assert_eq!(plan.sort_column.as_deref(), Some("size"));
         assert!(!plan.sort_ascending);

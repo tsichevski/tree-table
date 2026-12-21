@@ -28,6 +28,12 @@
 //! and convert it to the base [`gtk::Sorter`] type automatically.
 
 use gtk::{gio, glib, prelude::*};
+use std::fmt::Debug;
+use std::hash::Hash;
+
+/// Trait alias for column identifiers (`String`, `i32`, `u32`, or a `#[derive(...)]` enum).
+pub trait ColumnId: Clone + Eq + Hash + Debug + 'static {}
+impl<T: Clone + Eq + Hash + Debug + 'static> ColumnId for T {}
 
 /// Closure returning the child `gio::ListModel` for a branch node in
 /// [`TableMode::Tree`], or `None` for leaf nodes.
@@ -170,15 +176,15 @@ impl<T: glib::object::IsA<glib::Object>> ColumnSpec<T> {
 /// [`crate::TreeTable::apply_config`]. Because saved configs may come from an
 /// older app version or be edited manually, `apply_config` always sanitizes
 /// them through [`crate::normalize_layout`] before mutating GTK widgets.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct TableConfig {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableConfig<Id: ColumnId = String> {
     /// Visual order of column IDs from left (`0`) to right.
-    pub column_order: Vec<String>,
+    pub column_order: Vec<Id>,
     /// IDs of columns currently hidden by the user.
-    pub hidden_columns: Vec<String>,
+    pub hidden_columns: Vec<Id>,
     /// Active sort column ID, or `None` when unsorted.
-    pub sort_column: Option<String>,
+    pub sort_column: Option<Id>,
     /// `true` for ascending sort, `false` for descending sort.
     pub sort_ascending: bool,
 }
