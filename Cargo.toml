@@ -1,0 +1,17 @@
+[package]
+name = "tree-table"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+
+[features]
+default = []
+serde = ["dep:serde"]
+
+[dependencies]
+gtk = { package = "gtk4", version = "0.11", features = ["v4_12"] }
+serde = { version = "1", features = ["derive"], optional = true }
+
+[[test]]
+name = "gtk_widget"
+harness = false
