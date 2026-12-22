@@ -39,11 +39,10 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-// `prelude::*` brings GObject/Widget/ListModel extension traits into scope,
-// and `subclass::prelude::*` brings `ObjectSubclass`, `ObjectImpl`, and `.imp()`.
 use gtk::{gio, glib, prelude::*, subclass::prelude::*};
 use tree_table::{
     ColumnSpec, SelectionMode, TableConfig, TableMode, TreeTable, build_column_picker,
+    spec::TableStyle,
 };
 
 /// Private GObject implementation module (`glib::object_subclass` convention).
@@ -489,6 +488,34 @@ fn build_ui(app: &gtk::Application) {
     let reset_btn = gtk::Button::builder().label("Reset").build();
     let restore_btn = gtk::Button::builder().label("Restore").build();
 
+    let font_spin = gtk::SpinButton::with_range(0.0, 32.0, 0.5);
+    font_spin.set_value(0.0);
+    font_spin.set_tooltip_text(Some("Font size in pt (0 = theme default)"));
+
+    let row_height_spin = gtk::SpinButton::with_range(0.0, 96.0, 2.0);
+    row_height_spin.set_value(0.0);
+    row_height_spin.set_tooltip_text(Some("Minimum row height in px (0 = default)"));
+
+    let cell_pad_spin = gtk::SpinButton::with_range(-1.0, 24.0, 1.0);
+    cell_pad_spin.set_value(-1.0);
+    cell_pad_spin.set_tooltip_text(Some("Cell top/bottom padding in px (-1 = default)"));
+
+    let current_style = {
+        let font_spin = font_spin.clone();
+        let row_height_spin = row_height_spin.clone();
+        let cell_pad_spin = cell_pad_spin.clone();
+        move || {
+            let font_val = font_spin.value();
+            let row_val = row_height_spin.value() as i32;
+            let pad_val = cell_pad_spin.value() as i32;
+            TableStyle {
+                font_size_pt: (font_val > 0.0).then_some(font_val),
+                row_min_height: (row_val > 0).then_some(row_val),
+                cell_vertical_padding: (pad_val >= 0).then_some(pad_val),
+            }
+        }
+    };
+
     // Reads the active entry from `selection_dropdown` (index 0 = Multi, index 1 = Single).
     let current_selection_mode = {
         let selection_dropdown = selection_dropdown.clone();
@@ -508,29 +535,27 @@ fn build_ui(app: &gtk::Application) {
         move |table: &TreeTable<DemoItem>, sel_mode: SelectionMode| {
             let table_clone = table.clone();
             let status_clone = status.clone();
-            table
-                .selection()
-                .connect_selection_changed(move |_, _, _| {
-                    let text = match sel_mode {
-                        SelectionMode::Single => match table_clone.selected_item() {
-                            Some(item) => format!("Selected (Single): {}", item.name()),
-                            None => "Selected (Single): none".to_owned(),
-                        },
-                        SelectionMode::Multi => {
-                            let names: Vec<String> = table_clone
-                                .selected_items()
-                                .into_iter()
-                                .map(|item| item.name())
-                                .collect();
-                            if names.is_empty() {
-                                "Selected (Multi): none".to_owned()
-                            } else {
-                                format!("Selected (Multi, {}): {}", names.len(), names.join(", "))
-                            }
+            table.selection().connect_selection_changed(move |_, _, _| {
+                let text = match sel_mode {
+                    SelectionMode::Single => match table_clone.selected_item() {
+                        Some(item) => format!("Selected (Single): {}", item.name()),
+                        None => "Selected (Single): none".to_owned(),
+                    },
+                    SelectionMode::Multi => {
+                        let names: Vec<String> = table_clone
+                            .selected_items()
+                            .into_iter()
+                            .map(|item| item.name())
+                            .collect();
+                        if names.is_empty() {
+                            "Selected (Multi): none".to_owned()
+                        } else {
+                            format!("Selected (Multi, {}): {}", names.len(), names.join(", "))
                         }
-                    };
-                    status_clone.set_label(&text);
-                });
+                    }
+                };
+                status_clone.set_label(&text);
+            });
         }
     };
     wire_selection(&active_table.borrow(), SelectionMode::Multi);
@@ -544,11 +569,13 @@ fn build_ui(app: &gtk::Application) {
         let status = status.clone();
         let mode_toggle = mode_toggle.clone();
         let current_selection_mode = current_selection_mode.clone();
+        let current_style = current_style.clone();
         let wire_selection = wire_selection.clone();
         move || {
             let use_flat = mode_toggle.is_active();
             let sel_mode = current_selection_mode();
             let next = create_table(!use_flat, sel_mode);
+            next.set_style(&current_style());
             scroller.set_child(Some(next.widget()));
             columns_btn.set_popover(Some(&build_column_picker(&next)));
             wire_selection(&next, sel_mode);
@@ -578,6 +605,19 @@ fn build_ui(app: &gtk::Application) {
         selection_dropdown.connect_selected_notify(move |_| {
             rebuild_table();
         });
+    }
+
+    {
+        let active_table = Rc::clone(&active_table);
+        let current_style = current_style.clone();
+        let apply_style_now = move || {
+            active_table.borrow().set_style(&current_style());
+        };
+        let apply_font = apply_style_now.clone();
+        font_spin.connect_value_changed(move |_| apply_font());
+        let apply_row = apply_style_now.clone();
+        row_height_spin.connect_value_changed(move |_| apply_row());
+        cell_pad_spin.connect_value_changed(move |_| apply_style_now());
     }
 
     {
@@ -642,18 +682,33 @@ fn build_ui(app: &gtk::Application) {
     toolbar.append(&reset_btn);
     toolbar.append(&restore_btn);
 
+    let style_bar = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(6)
+        .margin_bottom(6)
+        .margin_start(8)
+        .margin_end(8)
+        .build();
+    style_bar.append(&gtk::Label::new(Some("Font (pt):")));
+    style_bar.append(&font_spin);
+    style_bar.append(&gtk::Label::new(Some("Row height (px):")));
+    style_bar.append(&row_height_spin);
+    style_bar.append(&gtk::Label::new(Some("Cell pad (px):")));
+    style_bar.append(&cell_pad_spin);
+
     let root_box = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .build();
     root_box.append(&toolbar);
+    root_box.append(&style_bar);
     root_box.append(&scroller);
     root_box.append(&status);
 
     let window = gtk::ApplicationWindow::builder()
         .application(app)
         .title("tree-table demo")
-        .default_width(820)
-        .default_height(420)
+        .default_width(860)
+        .default_height(460)
         .child(&root_box)
         .build();
 

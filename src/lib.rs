@@ -1,42 +1,26 @@
-//! Unified, configurable table and tree-table widget built on `gtk::ColumnView`.
+//! Unified configurable `Flat` and `Tree` table widget built on `gtk4`.
 //!
 //! # Why This Crate Exists
 //!
-//! GTK 4 deprecated the legacy `GtkTreeStore` / `GtkTreeView` API in favor of
-//! composable `gio::ListModel` views (`gtk::ListView`, `gtk::GridView`, and
-//! `gtk::ColumnView`). `gtk::ColumnView` already handles column resizing,
-//! header-driven sorting, visibility toggling, and column drag-and-drop, but
-//! wiring those pieces together consistently across both flat tables and
-//! hierarchical trees requires repetitive boilerplate:
+//! GTK 4 deprecated the legacy `GtkTreeStore` / `GtkTreeView` API in GTK 4.10
+//! in favor of list-model-based widgets (`gio::ListModel` + `gtk::ColumnView`).
+//! Building a reusable table that works in both flat and hierarchical modes
+//! requires wiring `gio::ListStore`, `gtk::TreeListModel`, `gtk::SortListModel`,
+//! `gtk::TreeListRowSorter`, `gtk::SingleSelection` / `gtk::MultiSelection`,
+//! `gtk::SignalListItemFactory`, and `gtk::TreeExpander` together in a strict
+//! order.
 //!
-//! - Wrapping `gio::ListStore` in `gtk::TreeListModel` only in tree mode.
-//! - Wrapping `view.sorter()` in `gtk::TreeListRowSorter` so header clicks
-//!   sort siblings within each parent branch rather than flattening the tree.
-//! - Unwrapping `gtk::TreeListRow` inside every column's cell factory while
-//!   keeping cell binders agnostic to `Flat` vs `Tree` mode.
-//! - Keeping the primary column (`index 0`) permanently pinned in `Tree` mode
-//!   against header dragging, programmatic removal, hiding, and tampered saved
-//!   configs while leaving all columns unlocked in `Flat` mode.
-//! - Supporting both `Single` and `Multi` row selection behind a uniform
-//!   `gtk::SelectionModel` handle.
+//! `tree-table` encapsulates that pipeline behind a small declarative API:
 //!
-//! # Module Map
-//!
-//! - [`spec`]: Declarative inputs ([`TableMode`], [`SelectionMode`],
-//!   [`ColumnSpec`]) and the serializable layout snapshot ([`TableConfig`]).
-//! - [`model`]: List-model and sorter pipeline wiring plus row unwrapping
-//!   ([`extract_row`], [`extract_item`], [`bind_model`]).
-//! - [`pin`]: Runtime invariant keeping column `0` visible and at index `0`
-//!   in `Tree` mode ([`PinnedColumn`]).
-//! - [`picker`]: Popover UI ([`build_column_picker`]) for toggling visibility
-//!   and moving unlocked columns.
-//! - [`widget`]: High-level [`TreeTable`] controller and pure layout
-//!   normalization helpers ([`NormalizedLayout`], [`normalize_layout`]).
-//!
-//! # Re-exports
-//!
-//! [`gio`] and [`glib`] are re-exported directly from `gtk4` so downstream
-//! callers always use the exact `gtk-rs` crate generation linked by this crate.
+//! - [`spec`]: [`TableMode`], [`SelectionMode`], [`ColumnId`], [`ColumnSpec`],
+//!   [`TableStyle`], and [`TableConfig`].
+//! - [`model`]: Unified `Flat` and `Tree` model/sorter pipeline (`bind_model`)
+//!   plus row-unwrapping helpers (`extract_item`, `extract_row`).
+//! - [`pin`]: Index-`0` lock ([`PinnedColumn`]) installed in `TableMode::Tree`
+//!   so the tree expander column cannot be moved, removed, or hidden.
+//! - [`picker`]: Ready-made column chooser popover ([`build_column_picker`]).
+//! - [`widget`]: High-level [`TreeTable`] controller wrapping `gtk::ColumnView`
+//!   along with pure layout normalization ([`normalize_layout`]).
 
 pub use gtk::{gio, glib};
 
@@ -46,9 +30,11 @@ pub mod pin;
 pub mod spec;
 pub mod widget;
 
+pub use model::{bind_model, extract_item, extract_row};
 pub use picker::build_column_picker;
 pub use pin::PinnedColumn;
 pub use spec::{
-    BindCellFn, ChildrenFn, ColumnSpec, MakeCellFn, SelectionMode, TableConfig, TableMode,
+    BindCellFn, ChildrenFn, ColumnId, ColumnSpec, MakeCellFn, SelectionMode, TableConfig,
+    TableMode, TableStyle,
 };
-pub use widget::{NormalizedLayout, TreeTable, normalize_layout};
+pub use widget::{normalize_layout, render_table_css, ColumnEntry, NormalizedLayout, TreeTable};

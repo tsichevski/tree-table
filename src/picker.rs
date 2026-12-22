@@ -1,33 +1,26 @@
-//! Column-chooser popover for visibility toggles and column ordering.
+//! Column chooser `gtk::Popover` for toggling visibility and reordering.
 //!
-//! # Design Notes
-//!
-//! A `gtk::Popover` works well attached either to a toolbar `gtk::MenuButton`
-//! (via `menu_button.set_popover(Some(&popover))`) or opened on demand from a
-//! header context menu:
-//!
-//! - **In `Tree` mode**: Column `0` is pinned, so its toggle is checked and
-//!   insensitive (`set_sensitive(false)`), and secondary columns (`1..`) can
-//!   move within `1..total`.
-//! - **In `Flat` mode**: No column is pinned, so every column (including index
-//!   `0`) has an active visibility checkbox and can move across `0..total`.
-//! - **Live rebuild on `map`**: Populating the popover inside `connect_map`
-//!   ensures the list always reflects the current visual column order even if
-//!   the user previously reordered columns by dragging headers or called
-//!   [`TreeTable::apply_config`].
+//! Whenever the popover maps on screen (`connect_map`), it refreshes its rows
+//! from the live column order of [`TreeTable`]. When
+//! [`TreeTable::has_pinned_column`] is `true` (`TableMode::Tree`), index `0` is
+//! rendered checked and insensitive and secondary columns move within
+//! `1..total`. In `TableMode::Flat`, all columns (including index `0`) have
+//! active visibility toggles and move buttons across `0..total`.
 
-use gtk::{glib, prelude::*};
+use gtk::prelude::*;
 
+use crate::spec::ColumnId;
 use crate::widget::TreeTable;
 
-/// Builds a `gtk::Popover` that lets users toggle visibility and reorder
-/// unlocked columns on `table`.
-pub fn build_column_picker<T: glib::object::IsA<glib::Object>>(
-    table: &TreeTable<T>,
-) -> gtk::Popover {
+/// Builds a `gtk::Popover` allowing users to show, hide, and reorder columns.
+pub fn build_column_picker<T, Id>(table: &TreeTable<T, Id>) -> gtk::Popover
+where
+    T: gtk::glib::object::IsA<gtk::glib::Object>,
+    Id: ColumnId,
+{
     let list_box = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
-        .spacing(6)
+        .spacing(4)
         .margin_top(8)
         .margin_bottom(8)
         .margin_start(8)
@@ -37,89 +30,88 @@ pub fn build_column_picker<T: glib::object::IsA<glib::Object>>(
     let popover = gtk::Popover::builder().child(&list_box).build();
 
     let table_for_map = table.clone();
-    let container_for_map = list_box.clone();
+    let list_for_map = list_box.clone();
     popover.connect_map(move |_| {
-        populate_picker_rows(&container_for_map, &table_for_map);
+        populate_picker_rows(&list_for_map, &table_for_map);
     });
 
     popover
 }
 
-/// Clears `container` and appends one control row per column in current visual
-/// order (`0..n`).
-fn populate_picker_rows<T: glib::object::IsA<glib::Object>>(
-    container: &gtk::Box,
-    table: &TreeTable<T>,
-) {
+fn populate_picker_rows<T, Id>(container: &gtk::Box, table: &TreeTable<T, Id>)
+where
+    T: gtk::glib::object::IsA<gtk::glib::Object>,
+    Id: ColumnId,
+{
     while let Some(child) = container.first_child() {
         container.remove(&child);
     }
 
-    let entries = table.column_entries();
+    let entries = table.columns();
     let total = entries.len();
-    let min_index: usize = usize::from(table.has_pinned_column());
+    let min_index = usize::from(table.has_pinned_column());
 
     for (idx, entry) in entries.into_iter().enumerate() {
+        let is_locked = idx < min_index;
         let row = gtk::Box::builder()
             .orientation(gtk::Orientation::Horizontal)
             .spacing(6)
             .build();
 
-        let toggle = gtk::CheckButton::builder()
+        let check = gtk::CheckButton::builder()
             .label(&entry.title)
-            .active(entry.visible)
+            .active(if is_locked {
+                true
+            } else {
+                entry.column.is_visible()
+            })
             .hexpand(true)
+            .sensitive(!is_locked)
             .build();
 
-        if entry.pinned {
-            // In Tree mode, keep column 0 visible in the picker so users see
-            // why it cannot be hidden or moved below secondary columns.
-            toggle.set_active(true);
-            toggle.set_sensitive(false);
-            row.append(&toggle);
-            container.append(&row);
-            continue;
+        if !is_locked {
+            let table_toggle = table.clone();
+            let col_id = entry.id.clone();
+            check.connect_toggled(move |btn| {
+                table_toggle.set_column_visible(&col_id, btn.is_active());
+            });
+        }
+        row.append(&check);
+
+        if !is_locked {
+            let up_btn = gtk::Button::builder()
+                .icon_name("go-up-symbolic")
+                .tooltip_text("Move column left")
+                .sensitive(idx > min_index)
+                .build();
+            {
+                let table_up = table.clone();
+                let container_up = container.clone();
+                let col_id = entry.id.clone();
+                up_btn.connect_clicked(move |_| {
+                    table_up.move_column(&col_id, idx.saturating_sub(1));
+                    populate_picker_rows(&container_up, &table_up);
+                });
+            }
+            row.append(&up_btn);
+
+            let down_btn = gtk::Button::builder()
+                .icon_name("go-down-symbolic")
+                .tooltip_text("Move column right")
+                .sensitive(idx + 1 < total)
+                .build();
+            {
+                let table_down = table.clone();
+                let container_down = container.clone();
+                let col_id = entry.id.clone();
+                down_btn.connect_clicked(move |_| {
+                    table_down.move_column(&col_id, idx + 1);
+                    populate_picker_rows(&container_down, &table_down);
+                });
+            }
+            row.append(&down_btn);
         }
 
-        let table_for_toggle = table.clone();
-        let col_id = entry.id.clone();
-        toggle.connect_toggled(move |btn| {
-            table_for_toggle.set_column_visible(&col_id, btn.is_active());
-        });
-        row.append(&toggle);
-
-        // When Tree mode pins index 0, `min_index` is 1; in Flat mode it is 0.
-        let up_btn = gtk::Button::builder()
-            .icon_name("go-up-symbolic")
-            .tooltip_text("Move column left")
-            .sensitive(idx > min_index)
-            .build();
-        let down_btn = gtk::Button::builder()
-            .icon_name("go-down-symbolic")
-            .tooltip_text("Move column right")
-            .sensitive(idx + 1 < total)
-            .build();
-
-        let table_up = table.clone();
-        let container_up = container.clone();
-        let id_up = entry.id.clone();
-        up_btn.connect_clicked(move |_| {
-            let target = (idx as u32).saturating_sub(1).max(min_index as u32);
-            table_up.move_column(&id_up, target);
-            populate_picker_rows(&container_up, &table_up);
-        });
-
-        let table_down = table.clone();
-        let container_down = container.clone();
-        let id_down = entry.id.clone();
-        down_btn.connect_clicked(move |_| {
-            let target = (idx as u32).saturating_add(1);
-            table_down.move_column(&id_down, target);
-            populate_picker_rows(&container_down, &table_down);
-        });
-
-        row.append(&up_btn);
-        row.append(&down_btn);
         container.append(&row);
     }
 }
