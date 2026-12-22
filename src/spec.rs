@@ -9,7 +9,8 @@
 //! By default `Id` is `String`, so `ColumnSpec<MyItem>`, `TableConfig`, and
 //! `TreeTable<MyItem>` require no extra type argument. Callers who prefer
 //! integer IDs (`i32`, `u32`) or a strongly typed `enum` can pass any type
-//! implementing [`ColumnId`].
+//! implementing [`ColumnId`]. The id's [`Display`] text is the GTK column id
+//! and the cell widget name.
 //!
 //! # Note on `gtk::prelude::*`
 //!
@@ -18,19 +19,19 @@
 //! `gtk4-rs`, `.upcast()` lives on `glib::object::Cast`, which is brought into
 //! scope by importing `gtk::prelude::*`.
 
-use std::fmt::Debug;
-use std::hash::Hash;
-
 use gtk::{gio, glib, prelude::*};
+use serde::{Deserialize, Serialize};
+use std::fmt::{Debug, Display};
+use std::hash::Hash;
 
 /// Trait implemented automatically for valid column identifier types.
 ///
-/// Any `Clone + Eq + Hash + Debug + 'static` type—including `String`, `i32`,
-/// `u32`, or a `#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]` enum—can be
-/// used as a column ID.
-pub trait ColumnId: Clone + Eq + Hash + Debug + 'static {}
+/// Any `Clone + Eq + Hash + Debug + Display + 'static` type—including `String`,
+/// `i32`, or `u32`—can be used as a column ID. A custom enum must implement
+/// [`Display`]: that string is the GTK column id and the cell widget name.
+pub trait ColumnId: Clone + Eq + Hash + Debug + Display + 'static {}
 
-impl<T: Clone + Eq + Hash + Debug + 'static> ColumnId for T {}
+impl<T: Clone + Eq + Hash + Debug + Display + 'static> ColumnId for T {}
 
 /// Closure returning the child list model for a branch node in `TableMode::Tree`.
 ///
@@ -82,6 +83,10 @@ pub struct ColumnSpec<T: glib::object::IsA<glib::Object>, Id: ColumnId = String>
     pub resizable: bool,
     /// Whether leftover horizontal space is distributed into this column.
     pub expand: bool,
+    /// Tooltip callback: given a reference to the row item, it returns the
+    /// full text to display in a tooltip when the user hovers the cell.
+    /// Set to `None` for no tooltip.
+    pub tooltip_text: Option<Box<dyn Fn(&T) -> String + 'static>>,
     /// Optional per-column sorter combined into `gtk::ColumnView::sorter()`.
     pub sorter: Option<gtk::Sorter>,
     /// Factory callback allocating an unbound widget for a cell slot.
@@ -97,6 +102,7 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId> ColumnSpec<T, Id> {
         title: impl Into<String>,
         make_cell: impl Fn() -> gtk::Widget + 'static,
         bind_cell: impl Fn(&gtk::Widget, &T) + 'static,
+        tooltip_text: Option<Box<dyn Fn(&T) -> String + 'static>>,
     ) -> Self {
         Self {
             id: id.into(),
@@ -107,6 +113,7 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId> ColumnSpec<T, Id> {
             sorter: None,
             make_cell: Box::new(make_cell),
             bind_cell: Box::new(bind_cell),
+            tooltip_text,
         }
     }
 
@@ -149,7 +156,7 @@ pub struct TableStyle {
 }
 
 /// Snapshot of user-configurable column layout and sort state.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct TableConfig<Id: ColumnId = String> {
     /// Column IDs ordered left-to-right.
     pub column_order: Vec<Id>,

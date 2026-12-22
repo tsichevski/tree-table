@@ -70,6 +70,14 @@ mod imp {
         pub notes: RefCell<String>,
         /// Child store for branch rows in tree mode (`None` for leaf rows).
         pub children: RefCell<Option<gio::ListStore>>,
+        /// Author string shown in the new `Author` column.
+        pub author: RefCell<String>,
+        /// Priority value shown in the new `Priority` column.
+        pub priority: Cell<u32>,
+        /// Status string shown in the new `Status` column.
+        pub status: RefCell<String>,
+        /// Last access timestamp (Unix epoch seconds) shown in the new `Last Accessed` column.
+        pub last_accessed: Cell<i64>,
     }
 
     #[glib::object_subclass]
@@ -91,6 +99,10 @@ mod imp {
                     glib::ParamSpecUInt64::builder("size").build(),
                     glib::ParamSpecInt64::builder("modified").build(),
                     glib::ParamSpecString::builder("notes").build(),
+                    glib::ParamSpecString::builder("author").build(),
+                    glib::ParamSpecUInt::builder("priority").build(),
+                    glib::ParamSpecString::builder("status").build(),
+                    glib::ParamSpecInt64::builder("lastaccessed").build(),
                 ]
             })
         }
@@ -103,6 +115,10 @@ mod imp {
                 "size" => self.size.get().to_value(),
                 "modified" => self.modified.get().to_value(),
                 "notes" => self.notes.borrow().to_value(),
+                "author" => self.author.borrow().to_value(),
+                "priority" => self.priority.get().to_value(),
+                "status" => self.status.borrow().to_value(),
+                "lastaccessed" => self.last_accessed.get().to_value(),
                 other => unimplemented!("unknown property: {other}"),
             }
         }
@@ -126,6 +142,18 @@ mod imp {
                 "notes" => {
                     *self.notes.borrow_mut() = value.get().expect("notes must be a String");
                 }
+                "author" => {
+                    *self.author.borrow_mut() = value.get().expect("author must be a String");
+                }
+                "priority" => {
+                    self.priority.set(value.get().expect("priority must be a u32"));
+                }
+                "status" => {
+                    *self.status.borrow_mut() = value.get().expect("status must be a String");
+                }
+                "lastaccessed" => {
+                    self.last_accessed.set(value.get().expect("lastaccessed must be an i64"));
+                }
                 other => unimplemented!("unknown property: {other}"),
             }
         }
@@ -146,6 +174,10 @@ impl DemoItem {
         size: u64,
         modified: i64,
         notes: &str,
+        author: &str,
+        priority: u32,
+        status: &str,
+        last_accessed: i64,
         children: Option<gio::ListStore>,
     ) -> Self {
         let item: Self = glib::Object::builder()
@@ -154,6 +186,10 @@ impl DemoItem {
             .property("size", size)
             .property("modified", modified)
             .property("notes", notes)
+            .property("author", author)
+            .property("priority", priority)
+            .property("status", status)
+            .property("lastaccessed", last_accessed)
             .build();
         // `children` holds a `gio::ListStore` directly in Rust rather than as a GObject property.
         *item.imp().children.borrow_mut() = children;
@@ -180,6 +216,22 @@ impl DemoItem {
         self.property("notes")
     }
 
+    fn author(&self) -> String {
+        self.property("author")
+    }
+
+    fn priority(&self) -> u32 {
+        self.property("priority")
+    }
+
+    fn status(&self) -> String {
+        self.property("status")
+    }
+
+    fn last_accessed(&self) -> i64 {
+        self.property("lastaccessed")
+    }
+
     /// Clones the reference-counted `gio::ListStore` handle (cheap pointer bump).
     fn children(&self) -> Option<gio::ListStore> {
         self.imp().children.borrow().clone()
@@ -198,12 +250,17 @@ fn format_unix_timestamp(epoch_secs: i64) -> String {
 /// Builds a two-level directory tree for `TableMode::Tree`.
 fn build_tree_store() -> gio::ListStore {
     let src_children = gio::ListStore::new::<DemoItem>();
+    // Double the original source items
     src_children.append(&DemoItem::new(
         "widget.rs",
         "Rust source",
         11_420,
         1_766_314_800,
         "TreeTable controller",
+        "Alice",
+        3,
+        "Active",
+        1_766_314_800,
         None,
     ));
     src_children.append(&DemoItem::new(
@@ -212,6 +269,10 @@ fn build_tree_store() -> gio::ListStore {
         1_980,
         1_766_142_000,
         "Index-0 lock guard",
+        "Bob",
+        1,
+        "Pending",
+        1_766_142_000,
         None,
     ));
     src_children.append(&DemoItem::new(
@@ -220,6 +281,10 @@ fn build_tree_store() -> gio::ListStore {
         1_120,
         1_765_969_200,
         "Flat/Tree pipeline",
+        "Charlie",
+        5,
+        "Review",
+        1_765_969_200,
         None,
     ));
     src_children.append(&DemoItem::new(
@@ -228,6 +293,59 @@ fn build_tree_store() -> gio::ListStore {
         4_310,
         1_766_228_400,
         "Column chooser popover",
+        "Diana",
+        2,
+        "Done",
+        1_766_228_400,
+        None,
+    ));
+    src_children.append(&DemoItem::new(
+        "theme.json",
+        "JSON config",
+        2_560,
+        1_766_100_000,
+        "UI themes",
+        "Eve",
+        4,
+        "Active",
+        1_766_050_000,
+        None,
+    ));
+    // Additional source items
+    src_children.append(&DemoItem::new(
+        "main.rs",
+        "Rust source",
+        8_200,
+        1_766_400_000,
+        "Entry point",
+        "Frank",
+        2,
+        "Active",
+        1_766_300_000,
+        None,
+    ));
+    src_children.append(&DemoItem::new(
+        "lib.rs",
+        "Rust source",
+        5_500,
+        1_766_250_000,
+        "Library code",
+        "Grace",
+        3,
+        "Review",
+        1_766_200_000,
+        None,
+    ));
+    src_children.append(&DemoItem::new(
+        "utils.rs",
+        "Rust source",
+        2_800,
+        1_766_150_000,
+        "Utility functions",
+        "Hank",
+        1,
+        "Done",
+        1_766_100_000,
         None,
     ));
 
@@ -238,6 +356,59 @@ fn build_tree_store() -> gio::ListStore {
         3_640,
         1_766_318_400,
         "Project overview",
+        "Ivy",
+        1,
+        "Published",
+        1_766_318_400,
+        None,
+    ));
+    docs_children.append(&DemoItem::new(
+        "CHANGELOG.md",
+        "Markdown",
+        1_280,
+        1_766_200_000,
+        "Recent changes",
+        "Jack",
+        3,
+        "Draft",
+        1_766_180_000,
+        None,
+    ));
+    docs_children.append(&DemoItem::new(
+        "API.md",
+        "Markdown",
+        8_000,
+        1_766_000_000,
+        "API reference",
+        "Kate",
+        2,
+        "Review",
+        1_766_000_000,
+        None,
+    ));
+    // Additional docs items
+    docs_children.append(&DemoItem::new(
+        "CONTRIBUTING.md",
+        "Markdown",
+        1_500,
+        1_766_300_000,
+        "Contribution guide",
+        "Leo",
+        1,
+        "Pending",
+        1_766_290_000,
+        None,
+    ));
+    docs_children.append(&DemoItem::new(
+        "LICENSE",
+        "Text",
+        500,
+        1_766_100_000,
+        "Software license",
+        "Mia",
+        2,
+        "Approved",
+        1_766_080_000,
         None,
     ));
 
@@ -248,6 +419,10 @@ fn build_tree_store() -> gio::ListStore {
         18_830,
         1_766_314_800,
         "Library modules",
+        "Nick",
+        2,
+        "Active",
+        1_766_310_000,
         Some(src_children),
     ));
     root.append(&DemoItem::new(
@@ -256,6 +431,10 @@ fn build_tree_store() -> gio::ListStore {
         3_640,
         1_766_318_400,
         "Documentation",
+        "Olivia",
+        4,
+        "Published",
+        1_766_315_000,
         Some(docs_children),
     ));
     root.append(&DemoItem::new(
@@ -264,6 +443,22 @@ fn build_tree_store() -> gio::ListStore {
         420,
         1_765_796_400,
         "Crate metadata",
+        "Paul",
+        1,
+        "Pending",
+        1_765_790_000,
+        None,
+    ));
+    root.append(&DemoItem::new(
+        "README.md",
+        "Markdown",
+        10_000,
+        1_766_500_000,
+        "Project readme",
+        "Quinn",
+        3,
+        "Published",
+        1_766_400_000,
         None,
     ));
     root
@@ -278,6 +473,10 @@ fn build_flat_store() -> gio::ListStore {
         11_420,
         1_766_314_800,
         "TreeTable controller",
+        "Alice",
+        3,
+        "Active",
+        1_766_314_800,
         None,
     ));
     root.append(&DemoItem::new(
@@ -286,6 +485,10 @@ fn build_flat_store() -> gio::ListStore {
         1_980,
         1_766_142_000,
         "Index-0 lock guard",
+        "Bob",
+        1,
+        "Pending",
+        1_766_142_000,
         None,
     ));
     root.append(&DemoItem::new(
@@ -294,6 +497,10 @@ fn build_flat_store() -> gio::ListStore {
         1_120,
         1_765_969_200,
         "Flat/Tree pipeline",
+        "Charlie",
+        5,
+        "Review",
+        1_765_969_200,
         None,
     ));
     root.append(&DemoItem::new(
@@ -302,6 +509,10 @@ fn build_flat_store() -> gio::ListStore {
         4_310,
         1_766_228_400,
         "Column chooser popover",
+        "Diana",
+        2,
+        "Done",
+        1_766_228_400,
         None,
     ));
     root.append(&DemoItem::new(
@@ -310,14 +521,118 @@ fn build_flat_store() -> gio::ListStore {
         1_650,
         1_766_055_600,
         "ColumnSpec & TableConfig",
+        "Eve",
+        2,
+        "Active",
+        1_766_050_000,
         None,
     ));
     root.append(&DemoItem::new(
-        "Cargo.toml",
-        "TOML manifest",
-        420,
-        1_765_796_400,
-        "Crate metadata",
+        "theme.json",
+        "JSON config",
+        2_560,
+        1_766_100_000,
+        "UI themes",
+        "Frank",
+        4,
+        "Pending",
+        1_766_100_000,
+        None,
+    ));
+    root.append(&DemoItem::new(
+        "CHANGELOG.md",
+        "Markdown",
+        1_280,
+        1_766_200_000,
+        "Recent changes",
+        "Grace",
+        3,
+        "Draft",
+        1_766_180_000,
+        None,
+    ));
+    root.append(&DemoItem::new(
+        "API.md",
+        "Markdown",
+        8_000,
+        1_766_000_000,
+        "API reference",
+        "Hank",
+        1,
+        "Review",
+        1_766_000_000,
+        None,
+    ));
+    root.append(&DemoItem::new(
+        "main.rs",
+        "Rust source",
+        8_200,
+        1_766_400_000,
+        "Entry point",
+        "Ivy",
+        2,
+        "Active",
+        1_766_300_000,
+        None,
+    ));
+    root.append(&DemoItem::new(
+        "lib.rs",
+        "Rust source",
+        5_500,
+        1_766_250_000,
+        "Library code",
+        "Jack",
+        3,
+        "Review",
+        1_766_200_000,
+        None,
+    ));
+    root.append(&DemoItem::new(
+        "utils.rs",
+        "Rust source",
+        2_800,
+        1_766_150_000,
+        "Utility functions",
+        "Kate",
+        1,
+        "Done",
+        1_766_100_000,
+        None,
+    ));
+    root.append(&DemoItem::new(
+        "CONTRIBUTING.md",
+        "Markdown",
+        1_500,
+        1_766_300_000,
+        "Contribution guide",
+        "Leo",
+        1,
+        "Pending",
+        1_766_290_000,
+        None,
+    ));
+    root.append(&DemoItem::new(
+        "LICENSE",
+        "Text",
+        500,
+        1_766_100_000,
+        "Software license",
+        "Mia",
+        2,
+        "Approved",
+        1_766_080_000,
+        None,
+    ));
+    root.append(&DemoItem::new(
+        "README.md",
+        "Markdown",
+        10_000,
+        1_766_500_000,
+        "Project readme",
+        "Nick",
+        3,
+        "Published",
+        1_766_400_000,
         None,
     ));
     root
@@ -360,6 +675,7 @@ fn demo_columns() -> Vec<ColumnSpec<DemoItem>> {
                     label.set_label(&item.name());
                 }
             },
+            Some(Box::new(move |item: &DemoItem| format!("Name: {}", item.name()))),
         )
         .sorter(string_sorter("name")),
         ColumnSpec::new(
@@ -371,6 +687,7 @@ fn demo_columns() -> Vec<ColumnSpec<DemoItem>> {
                     label.set_label(&item.kind());
                 }
             },
+            Some(Box::new(move |item: &DemoItem| format!("Kind: {}", item.kind()))),
         )
         .sorter(string_sorter("kind")),
         ColumnSpec::new(
@@ -383,6 +700,7 @@ fn demo_columns() -> Vec<ColumnSpec<DemoItem>> {
                     label.set_label(&item.size().to_string());
                 }
             },
+            Some(Box::new(move |item: &DemoItem| format!("Size: {}", item.size()))),
         )
         .sorter(numeric_sorter("size")),
         ColumnSpec::new(
@@ -395,6 +713,7 @@ fn demo_columns() -> Vec<ColumnSpec<DemoItem>> {
                     label.set_label(&format_unix_timestamp(item.modified()));
                 }
             },
+            Some(Box::new(move |item: &DemoItem| format!("Modified: {}", format_unix_timestamp(item.modified())))),
         )
         .sorter(numeric_sorter("modified")),
         ColumnSpec::new(
@@ -406,9 +725,63 @@ fn demo_columns() -> Vec<ColumnSpec<DemoItem>> {
                     label.set_label(&item.notes());
                 }
             },
+            Some(Box::new(move |item: &DemoItem| format!("Notes: {}", item.notes()))),
         )
         .default_visible(false)
         .sorter(string_sorter("notes")),
+        // New columns for scrolling demo
+        ColumnSpec::new(
+            "author",
+            "Author",
+            || make_label(0.0, 14),
+            |w, item: &DemoItem| {
+                if let Some(label) = w.downcast_ref::<gtk::Label>() {
+                    label.set_label(&item.author());
+                }
+            },
+            Some(Box::new(move |item: &DemoItem| format!("Author: {}", item.author()))),
+        )
+        .sorter(string_sorter("author")),
+        ColumnSpec::new(
+            "priority",
+            "Priority",
+            || make_label(0.5, 10),
+            |w, item: &DemoItem| {
+                if let Some(label) = w.downcast_ref::<gtk::Label>() {
+                    label.set_label(&item.priority().to_string());
+                }
+            },
+            Some(Box::new(move |item: &DemoItem| format!("Priority: {}", item.priority()))),
+        )
+        .sorter(gtk::NumericSorter::new(Some(gtk::PropertyExpression::new(
+            DemoItem::static_type(),
+            gtk::Expression::NONE,
+            "priority",
+        )))),
+        ColumnSpec::new(
+            "status",
+            "Status",
+            || make_label(0.0, 14),
+            |w, item: &DemoItem| {
+                if let Some(label) = w.downcast_ref::<gtk::Label>() {
+                    label.set_label(&item.status());
+                }
+            },
+            Some(Box::new(move |item: &DemoItem| format!("Status: {}", item.status()))),
+        )
+        .sorter(string_sorter("status")),
+        ColumnSpec::new(
+            "last_accessed",
+            "Last Accessed",
+            || make_label(0.0, 18),
+            |w, item: &DemoItem| {
+                if let Some(label) = w.downcast_ref::<gtk::Label>() {
+                    label.set_label(&format_unix_timestamp(item.last_accessed()));
+                }
+            },
+            Some(Box::new(move |item: &DemoItem| format!("Last Accessed: {}", format_unix_timestamp(item.last_accessed())))),
+        )
+        .sorter(numeric_sorter("lastaccessed")),
     ]
 }
 

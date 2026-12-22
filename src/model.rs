@@ -54,7 +54,7 @@ pub fn bind_model<T: glib::object::IsA<glib::Object>>(
         TableMode::Flat => gtk::SortListModel::new(Some(root), view.sorter()),
         TableMode::Tree { children } => {
             let tree_model = gtk::TreeListModel::new(root, false, false, move |obj| {
-                obj.downcast_ref::<T>().and_then(|node| children(node))
+                obj.downcast_ref::<T>().and_then(&children)
             });
             let row_sorter = gtk::TreeListRowSorter::new(view.sorter());
             gtk::SortListModel::new(Some(tree_model), Some(row_sorter))

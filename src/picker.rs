@@ -30,9 +30,8 @@ where
     let popover = gtk::Popover::builder().child(&list_box).build();
 
     let table_for_map = table.clone();
-    let list_for_map = list_box.clone();
     popover.connect_map(move |_| {
-        populate_picker_rows(&list_for_map, &table_for_map);
+        populate_picker_rows(&list_box, &table_for_map);
     });
 
     popover
@@ -53,6 +52,7 @@ where
 
     for (idx, entry) in entries.into_iter().enumerate() {
         let is_locked = idx < min_index;
+        let id_name = entry.id.to_string();
         let row = gtk::Box::builder()
             .orientation(gtk::Orientation::Horizontal)
             .spacing(6)
@@ -60,6 +60,7 @@ where
 
         let check = gtk::CheckButton::builder()
             .label(&entry.title)
+            .name(format!("column-picker-{id_name}"))
             .active(if is_locked {
                 true
             } else {
@@ -81,6 +82,7 @@ where
         if !is_locked {
             let up_btn = gtk::Button::builder()
                 .icon_name("go-up-symbolic")
+                .name(format!("column-picker-up-{id_name}"))
                 .tooltip_text("Move column left")
                 .sensitive(idx > min_index)
                 .build();
@@ -97,13 +99,14 @@ where
 
             let down_btn = gtk::Button::builder()
                 .icon_name("go-down-symbolic")
+                .name(format!("column-picker-down-{id_name}"))
                 .tooltip_text("Move column right")
                 .sensitive(idx + 1 < total)
                 .build();
             {
                 let table_down = table.clone();
                 let container_down = container.clone();
-                let col_id = entry.id.clone();
+                let col_id = entry.id;
                 down_btn.connect_clicked(move |_| {
                     table_down.move_column(&col_id, idx + 1);
                     populate_picker_rows(&container_down, &table_down);

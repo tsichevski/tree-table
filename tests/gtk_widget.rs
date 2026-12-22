@@ -115,6 +115,7 @@ fn make_specs() -> Vec<ColumnSpec<TestNode>> {
                     label.set_label(&node.name());
                 }
             },
+            Some(Box::new(move |_item: &TestNode| "name".to_owned())),
         )
         .sorter(gtk::StringSorter::new(Some(name_expr))),
         ColumnSpec::new(
@@ -122,6 +123,7 @@ fn make_specs() -> Vec<ColumnSpec<TestNode>> {
             "Extra",
             || gtk::Label::new(None).upcast(),
             |_, _: &TestNode| {},
+            Some(Box::new(move |_item: &TestNode| "extra".to_owned())),
         ),
     ]
 }
@@ -195,8 +197,14 @@ fn test_per_level_tree_sorting() {
 
     let first_child = model_item(&selection, 1).expect("expanded child 0");
     let second_child = model_item(&selection, 2).expect("expanded child 1");
-    assert_eq!(extract_item::<TestNode>(&first_child).unwrap().name(), "a_child");
-    assert_eq!(extract_item::<TestNode>(&second_child).unwrap().name(), "z_child");
+    assert_eq!(
+        extract_item::<TestNode>(&first_child).unwrap().name(),
+        "a_child"
+    );
+    assert_eq!(
+        extract_item::<TestNode>(&second_child).unwrap().name(),
+        "z_child"
+    );
 }
 
 fn test_index_zero_pin_enforcement() {
@@ -209,28 +217,34 @@ fn test_index_zero_pin_enforcement() {
     view.append_column(&col_a);
     view.append_column(&col_b);
 
-    let pin = PinnedColumn::install(&view, "pinned", pinned_col.clone());
-    assert_eq!(pin.clamp_target_index(0), 1);
-    assert_eq!(pin.clamp_target_index(2), 2);
+    let _ = PinnedColumn::install(&view, "pinned", &pinned_col.clone());
+    assert_eq!(PinnedColumn::<&str>::clamp_target_index(0), 1);
+    assert_eq!(PinnedColumn::<&str>::clamp_target_index(2), 2);
 
     view.insert_column(2, &pinned_col);
     drain_idle();
     assert_eq!(
-        view.columns().item(0).and_downcast::<gtk::ColumnViewColumn>(),
+        view.columns()
+            .item(0)
+            .and_downcast::<gtk::ColumnViewColumn>(),
         Some(pinned_col.clone())
     );
 
     view.insert_column(0, &col_b);
     drain_idle();
     assert_eq!(
-        view.columns().item(0).and_downcast::<gtk::ColumnViewColumn>(),
+        view.columns()
+            .item(0)
+            .and_downcast::<gtk::ColumnViewColumn>(),
         Some(pinned_col.clone())
     );
 
     view.remove_column(&pinned_col);
     drain_idle();
     assert_eq!(
-        view.columns().item(0).and_downcast::<gtk::ColumnViewColumn>(),
+        view.columns()
+            .item(0)
+            .and_downcast::<gtk::ColumnViewColumn>(),
         Some(pinned_col.clone())
     );
 
@@ -244,12 +258,8 @@ fn test_flat_column_zero_unlocked_and_multi_selection() {
     root.append(&TestNode::new("two", None));
     root.append(&TestNode::new("three", None));
 
-    let table = TreeTable::with_selection(
-        root,
-        TableMode::Flat,
-        SelectionMode::Multi,
-        make_specs(),
-    );
+    let table =
+        TreeTable::with_selection(root, TableMode::Flat, SelectionMode::Multi, make_specs());
     assert!(!table.has_pinned_column());
 
     table.apply_config(&TableConfig {
@@ -258,10 +268,10 @@ fn test_flat_column_zero_unlocked_and_multi_selection() {
         sort_column: None,
         sort_ascending: true,
     });
-    let entries = table.column_entries();
+    let entries = table.columns();
     assert_eq!(entries[0].id, "extra");
     assert_eq!(entries[1].id, "name");
-    assert!(!entries[1].visible);
+    assert!(!entries[1].column.is_visible());
 
     table.selection().select_item(0, false);
     table.selection().select_item(2, false);

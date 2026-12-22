@@ -34,8 +34,7 @@ use gtk::{gio, glib, prelude::*};
 use crate::model::{bind_model, extract_item, extract_row};
 use crate::pin::PinnedColumn;
 use crate::spec::{
-    BindCellFn, ColumnId, ColumnSpec, MakeCellFn, SelectionMode, TableConfig, TableMode,
-    TableStyle,
+    BindCellFn, ColumnId, ColumnSpec, MakeCellFn, SelectionMode, TableConfig, TableMode, TableStyle,
 };
 
 static NEXT_STYLE_ID: AtomicUsize = AtomicUsize::new(1);
@@ -204,11 +203,7 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId> Clone for TreeTable<T, Id
 
 impl<T: glib::object::IsA<glib::Object>, Id: ColumnId> TreeTable<T, Id> {
     /// Creates a new table with [`SelectionMode::Single`].
-    pub fn new(
-        root: gio::ListStore,
-        mode: TableMode<T>,
-        columns: Vec<ColumnSpec<T, Id>>,
-    ) -> Self {
+    pub fn new(root: gio::ListStore, mode: TableMode<T>, columns: Vec<ColumnSpec<T, Id>>) -> Self {
         Self::with_selection(root, mode, SelectionMode::Single, columns)
     }
 
@@ -221,7 +216,10 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId> TreeTable<T, Id> {
         selection_mode: SelectionMode,
         columns: Vec<ColumnSpec<T, Id>>,
     ) -> Self {
-        assert!(!columns.is_empty(), "TreeTable requires at least one column");
+        assert!(
+            !columns.is_empty(),
+            "TreeTable requires at least one column"
+        );
 
         let is_tree = matches!(mode, TableMode::Tree { .. });
         let view = gtk::ColumnView::builder()
@@ -237,7 +235,14 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId> TreeTable<T, Id> {
 
         for (idx, spec) in columns.into_iter().enumerate() {
             let use_expander = is_tree && idx == 0;
-            let factory = build_column_factory::<T>(use_expander, spec.make_cell, spec.bind_cell);
+            let column_name = spec.id.to_string();
+            let factory = build_column_factory::<T>(
+                use_expander,
+                column_name.clone(),
+                spec.make_cell,
+                spec.bind_cell,
+                spec.tooltip_text,
+            );
 
             let initial_visible = if use_expander {
                 true
@@ -247,6 +252,7 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId> TreeTable<T, Id> {
 
             let mut builder = gtk::ColumnViewColumn::builder()
                 .title(&spec.title)
+                .id(&column_name)
                 .factory(&factory)
                 .resizable(spec.resizable)
                 .expand(spec.expand)
@@ -258,6 +264,7 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId> TreeTable<T, Id> {
 
             let column = builder.build();
             view.append_column(&column);
+            name_column_header(&view, idx, &format!("{column_name}-header"));
 
             if use_expander {
                 pinned_spec = Some((spec.id.clone(), column.clone()));
@@ -270,8 +277,8 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId> TreeTable<T, Id> {
             });
         }
 
-        let pin = pinned_spec
-            .map(|(pin_id, pin_col)| PinnedColumn::install(&view, pin_id, &pin_col));
+        let pin =
+            pinned_spec.map(|(pin_id, pin_col)| PinnedColumn::install(&view, pin_id, &pin_col));
 
         let selection = bind_model::<T>(&view, root, mode, selection_mode);
 
@@ -376,13 +383,13 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId> TreeTable<T, Id> {
         let list = self.inner.selection.upcast_ref::<gio::ListModel>();
         let mut out = Vec::new();
 
-        if let Some((mut iter, first_pos)) = gtk::BitsetIter::init_first(&bitset) {
+        if let Some((iter, first_pos)) = gtk::BitsetIter::init_first(&bitset) {
             if let Some(obj) = gio::prelude::ListModelExt::item(list, first_pos)
                 && let Some(item) = extract_item::<T>(&obj)
             {
                 out.push(item);
             }
-            while let Some(pos) = iter.next() {
+            for pos in iter {
                 if let Some(obj) = gio::prelude::ListModelExt::item(list, pos)
                     && let Some(item) = extract_item::<T>(&obj)
                 {
@@ -483,8 +490,10 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId> TreeTable<T, Id> {
 
 fn build_column_factory<T: glib::object::IsA<glib::Object>>(
     use_expander: bool,
+    cell_name: String,
     make_cell: MakeCellFn,
     bind_cell: BindCellFn<T>,
+    tooltip_text: Option<Box<dyn Fn(&T) -> String + 'static>>,
 ) -> gtk::SignalListItemFactory {
     let factory = gtk::SignalListItemFactory::new();
 
@@ -493,6 +502,7 @@ fn build_column_factory<T: glib::object::IsA<glib::Object>>(
             return;
         };
         let content = make_cell();
+        stamp_cell_name(&content, &cell_name);
         if use_expander {
             let expander = gtk::TreeExpander::builder().child(&content).build();
             cell.set_child(Some(&expander));
@@ -518,10 +528,24 @@ fn build_column_factory<T: glib::object::IsA<glib::Object>>(
                 expander.set_list_row(list_row.as_ref());
                 if let Some(inner) = expander.child() {
                     bind_cell(&inner, &item);
+                    // Set tooltip if configured (for tree column expander child)
+                    if let Some(tooltip_fn) = &tooltip_text {
+                        if let Some(label) = inner.downcast_ref::<gtk::Label>() {
+                            let text = tooltip_fn(&item);
+                            label.set_tooltip_text(Some(&text));
+                        }
+                    }
                 }
             }
         } else if let Some(content) = cell.child() {
             bind_cell(&content, &item);
+            // Set tooltip if configured
+            if let Some(tooltip_fn) = &tooltip_text {
+                if let Some(label) = content.downcast_ref::<gtk::Label>() {
+                    let text = tooltip_fn(&item);
+                    label.set_tooltip_text(Some(&text));
+                }
+            }
         }
     });
 
@@ -536,6 +560,60 @@ fn build_column_factory<T: glib::object::IsA<glib::Object>>(
     }
 
     factory
+}
+
+/// GTK reports an unset widget name as the type name (`GtkLabel`), not `""`.
+fn explicit_name(widget: &gtk::Widget) -> bool {
+    widget.widget_name().as_str() != widget.type_().name()
+}
+
+/// Name `widget` with `name` when neither it nor a descendant already has one.
+fn stamp_cell_name(widget: &gtk::Widget, name: &str) {
+    if explicit_name(widget) || descendant_has_explicit_name(widget) {
+        return;
+    }
+    widget.set_widget_name(name);
+}
+
+fn descendant_has_explicit_name(widget: &gtk::Widget) -> bool {
+    let mut child = widget.first_child();
+    while let Some(current) = child {
+        if explicit_name(&current) || descendant_has_explicit_name(&current) {
+            return true;
+        }
+        child = current.next_sibling();
+    }
+    false
+}
+
+/// Widget name of the header button GTK created for column `index`.
+fn name_column_header(view: &gtk::ColumnView, index: usize, name: &str) {
+    let Some(header) = header_widget(view) else {
+        return;
+    };
+    let mut child = header.first_child();
+    let mut at = 0;
+    while let Some(widget) = child {
+        if at == index {
+            if !explicit_name(&widget) {
+                widget.set_widget_name(name);
+            }
+            return;
+        }
+        at += 1;
+        child = widget.next_sibling();
+    }
+}
+
+fn header_widget(view: &gtk::ColumnView) -> Option<gtk::Widget> {
+    let mut child = view.first_child();
+    while let Some(widget) = child {
+        if widget.css_name() == "header" {
+            return Some(widget);
+        }
+        child = widget.next_sibling();
+    }
+    None
 }
 
 #[cfg(test)]
