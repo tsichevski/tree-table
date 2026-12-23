@@ -870,6 +870,7 @@ fn default_memento() -> TableMemento<String, u64> {
             "last_accessed".to_owned(),
         ],
         hidden_columns: vec!["notes".to_owned()],
+        column_widths: Vec::new(),
         sort_column: None,
         sort_ascending: true,
         expanded_rows: Vec::new(),
@@ -1121,7 +1122,8 @@ fn build_ui(app: &gtk::Application) {
             if let Some(memento) = saved_memento.borrow().as_ref() {
                 table.apply_memento(memento);
                 status.set_label(&format!(
-                    "Restored memento (expanded={:?}, selected={:?}, scroll=({:.0}, {:.0}))",
+                    "Restored memento (widths={:?}, expanded={:?}, selected={:?}, scroll=({:.0}, {:.0}))",
+                    memento.column_widths,
                     memento.expanded_rows,
                     memento.selected_rows,
                     memento.hadjustment,
@@ -1129,7 +1131,7 @@ fn build_ui(app: &gtk::Application) {
                 ));
             } else {
                 // Deliberately moves and hides `"name"` to verify pin enforcement in Tree mode,
-                // expands `"src"` (`id=1`), and selects child `101` + root `3`.
+                // resizes `"name"` to 220px, expands `"src"` (`id=1`), and selects `[101, 3]`.
                 let tampered = TableMemento {
                     column_order: vec![
                         "size".to_owned(),
@@ -1138,6 +1140,7 @@ fn build_ui(app: &gtk::Application) {
                         "name".to_owned(),
                     ],
                     hidden_columns: vec!["name".to_owned()],
+                    column_widths: vec![("name".to_owned(), 220)],
                     sort_column: Some("modified".to_owned()),
                     sort_ascending: false,
                     expanded_rows: vec![1],
@@ -1146,7 +1149,7 @@ fn build_ui(app: &gtk::Application) {
                     vadjustment: 40.0,
                 };
                 table.apply_memento(&tampered);
-                status.set_label("Applied tampered memento (expanded=[1], selected=[101, 3])");
+                status.set_label("Applied tampered memento (widths=[name:220], expanded=[1], selected=[101, 3])");
             }
         });
     }

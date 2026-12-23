@@ -166,14 +166,17 @@ pub struct TableStyle {
     pub cell_vertical_padding: Option<i32>,
 }
 
-/// Complete serializable view memento: column layout, sort state, expanded
-/// branches, selected domain row IDs, and horizontal/vertical scroll offsets.
+/// Complete serializable view memento: column layout, explicit column widths,
+/// sort state, expanded branches, selected domain row IDs, and scroll offsets.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct TableMemento<Id: ColumnId = String, R: RowId = ()> {
     /// Column IDs ordered left-to-right.
     pub column_order: Vec<Id>,
     /// Column IDs currently hidden from display.
     pub hidden_columns: Vec<Id>,
+    /// Explicit pixel widths (`fixed-width > 0`) for user-resized columns.
+    #[serde(default)]
+    pub column_widths: Vec<(Id, i32)>,
     /// Active sort column ID, if any.
     pub sort_column: Option<Id>,
     /// `true` for ascending order, `false` for descending order.

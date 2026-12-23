@@ -23,7 +23,7 @@
 //!   other `ColumnView` widgets in the application.
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::marker::PhantomData;
 use std::rc::Rc;
@@ -589,8 +589,8 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> TreeTable<T, Id
     }
 
     /// Captures the complete serializable view memento: column order, hidden
-    /// columns, primary sort state, expanded tree branches, selected domain row
-    /// IDs, and horizontal/vertical scroll offsets.
+    /// columns, explicit column widths, primary sort state, expanded tree
+    /// branches, selected domain row IDs, and horizontal/vertical scroll offsets.
     pub fn snapshot_memento(&self) -> TableMemento<Id, R> {
         let ordered = self.columns();
         let column_order = ordered.iter().map(|entry| entry.id.clone()).collect();
@@ -598,6 +598,13 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> TreeTable<T, Id
             .iter()
             .filter(|entry| !entry.column.is_visible())
             .map(|entry| entry.id.clone())
+            .collect();
+        let column_widths = ordered
+            .iter()
+            .filter_map(|entry| {
+                let w = entry.column.fixed_width();
+                (w > 0).then(|| (entry.id.clone(), w))
+            })
             .collect();
 
         let (sort_column, sort_ascending) = self.active_sort_state();
@@ -609,6 +616,7 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> TreeTable<T, Id
         TableMemento {
             column_order,
             hidden_columns,
+            column_widths,
             sort_column,
             sort_ascending,
             expanded_rows,
@@ -618,18 +626,27 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> TreeTable<T, Id
         }
     }
 
-    /// Restores column layout, sorting, branch expansion, row selection, and
-    /// scroll offsets from `memento`.
+    /// Restores column layout, column widths, sorting, branch expansion, row
+    /// selection, and scroll offsets from `memento`.
     pub fn apply_memento(&self, memento: &TableMemento<Id, R>) {
         let known_ids: Vec<Id> = self.inner.registered.iter().map(|r| r.id.clone()).collect();
         let pinned_id = self.inner.pin.as_ref().map(PinnedColumn::id);
         let plan = normalize_layout(pinned_id, &known_ids, memento);
+
+        let width_map: HashMap<&Id, i32> = memento
+            .column_widths
+            .iter()
+            .filter(|(_, w)| *w > 0)
+            .map(|(id, w)| (id, *w))
+            .collect();
 
         for (pos, id) in plan.column_order.iter().enumerate() {
             if let Some(reg) = self.inner.registered.iter().find(|r| &r.id == id) {
                 self.inner.view.insert_column(pos as u32, &reg.column);
                 let visible = pinned_id == Some(id) || !plan.hidden_columns.contains(id);
                 reg.column.set_visible(visible);
+                let fixed_w = width_map.get(id).copied().unwrap_or(-1);
+                reg.column.set_fixed_width(fixed_w);
             }
         }
 

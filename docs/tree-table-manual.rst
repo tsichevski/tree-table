@@ -237,6 +237,7 @@ and captures the complete user view state:
 
 - ``column_order: Vec<Id>``
 - ``hidden_columns: Vec<Id>``
+- ``column_widths: Vec<(Id, i32)>`` (explicit ``fixed-width`` pixels for resized columns)
 - ``sort_column: Option<Id>`` and ``sort_ascending: bool``
 - ``expanded_rows: Vec<R>``
 - ``selected_rows: Vec<R>``
@@ -244,7 +245,7 @@ and captures the complete user view state:
 
 .. code-block:: rust
 
-   // Capture current layout, sort, expansion, selection, and scroll offsets:
+   // Capture current layout, column widths, sort, expansion, selection, and scroll offsets:
    let memento = table.snapshot_memento();
    let json = serde_json::to_string_pretty(&memento)?;
 
@@ -253,8 +254,9 @@ and captures the complete user view state:
    table.apply_memento(&restored);
 
 ``apply_memento`` reconciles unknown or missing column IDs safely via
-``normalize_layout``, enforces column-``0`` pinning in ``Tree`` mode, expands
-saved branches top-down before selecting ``selected_rows``, and defers
+``normalize_layout``, enforces column-``0`` pinning in ``Tree`` mode, restores
+``fixed-width`` on resized columns (resetting unresized columns to ``-1``),
+expands saved branches top-down before selecting ``selected_rows``, and defers
 ``hadjustment`` / ``vadjustment`` restoration by one main-loop idle tick so
 ``gtk::ListView`` finishes measuring rows before clamping scroll bounds.
 

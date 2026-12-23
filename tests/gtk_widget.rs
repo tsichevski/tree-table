@@ -377,10 +377,11 @@ fn test_row_id_selection_and_memento_roundtrip() {
 
     let source = make_tree();
 
-    // Expand nested path 1 -> 10, reorder/hide secondary column, and select leaf 100 + root 2.
+    // Expand nested path 1 -> 10, resize column 0, hide secondary column, and select rows.
     source.set_expanded_row_ids(&[1, 10]);
     assert_eq!(source.expanded_row_ids(), vec![1, 10]);
 
+    source.columns()[0].column.set_fixed_width(185);
     source.set_column_visible(&"extra".to_owned(), false);
 
     let matched = source.select_row_ids(&[100, 2]);
@@ -398,6 +399,7 @@ fn test_row_id_selection_and_memento_roundtrip() {
     let mut memento: TableMemento<String, u64> = source.snapshot_memento();
     assert_eq!(memento.column_order, vec!["name", "extra"]);
     assert_eq!(memento.hidden_columns, vec!["extra"]);
+    assert_eq!(memento.column_widths, vec![("name".to_owned(), 185)]);
     assert_eq!(memento.expanded_rows, vec![1, 10]);
     assert_eq!(memento.selected_rows, vec![100, 2]);
 
@@ -410,6 +412,7 @@ fn test_row_id_selection_and_memento_roundtrip() {
     let restored = make_tree();
     assert!(restored.expanded_row_ids().is_empty());
     assert!(restored.selected_row_ids().is_empty());
+    assert_eq!(restored.columns()[0].column.fixed_width(), -1);
 
     restored.apply_memento(&memento);
     drain_idle();
@@ -417,8 +420,10 @@ fn test_row_id_selection_and_memento_roundtrip() {
     let entries = restored.columns();
     assert_eq!(entries[0].id, "name");
     assert!(entries[0].column.is_visible());
+    assert_eq!(entries[0].column.fixed_width(), 185);
     assert_eq!(entries[1].id, "extra");
     assert!(!entries[1].column.is_visible());
+    assert_eq!(entries[1].column.fixed_width(), -1);
 
     assert_eq!(restored.expanded_row_ids(), vec![1, 10]);
     assert_eq!(restored.selected_row_ids(), vec![100, 2]);
