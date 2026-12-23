@@ -34,7 +34,7 @@ use gtk::{gio, glib, prelude::*};
 use crate::model::{bind_model, extract_item, extract_row};
 use crate::pin::PinnedColumn;
 use crate::spec::{
-    BindCellFn, ColumnId, ColumnSpec, MakeCellFn, RowId, RowIdFn, SelectionMode, TableConfig,
+    BindCellFn, ColumnId, ColumnSpec, MakeCellFn, RowId, RowIdFn, SelectionMode, TableMemento,
     TableMode, TableStyle,
 };
 
@@ -51,7 +51,7 @@ pub struct ColumnEntry<Id: ColumnId = String> {
     pub column: gtk::ColumnViewColumn,
 }
 
-/// Pure, display-server-free result of normalizing a [`TableConfig`].
+/// Pure, display-server-free result of normalizing a [`TableMemento`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NormalizedLayout<Id: ColumnId = String> {
     /// Deduplicated column order across all known columns.
@@ -64,16 +64,16 @@ pub struct NormalizedLayout<Id: ColumnId = String> {
     pub sort_ascending: bool,
 }
 
-/// Reconciles an arbitrary or outdated [`TableConfig`] against `known_ids`.
+/// Reconciles an arbitrary or outdated [`TableMemento`] against `known_ids`.
 ///
 /// When `pinned_id` is `Some(pin)` (`TableMode::Tree`), `pin` is always placed
 /// at index `0` and removed from `hidden_columns`. When `pinned_id` is `None`
 /// (`TableMode::Flat`), all known columns—including the initial column `0`—can
 /// be reordered and hidden freely.
-pub fn normalize_layout<Id: ColumnId>(
+pub fn normalize_layout<Id: ColumnId, R: RowId>(
     pinned_id: Option<&Id>,
     known_ids: &[Id],
-    cfg: &TableConfig<Id>,
+    cfg: &TableMemento<Id, R>,
 ) -> NormalizedLayout<Id> {
     let known_set: HashSet<&Id> = known_ids.iter().collect();
     let mut seen: HashSet<Id> = HashSet::with_capacity(known_ids.len());
@@ -225,7 +225,7 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId> TreeTable<T, Id, ()> {
 impl<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> TreeTable<T, Id, R> {
     /// Creates a new table with a domain row-ID extractor callback so rows can
     /// be queried and selected via [`Self::selected_row_ids`], [`Self::select_row_id`],
-    /// and [`Self::select_row_ids`].
+    /// [`Self::select_row_ids`], and [`Self::snapshot_memento`] / [`Self::apply_memento`].
     ///
     /// Panics if `columns` is empty.
     pub fn with_row_id(
@@ -515,8 +515,83 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> TreeTable<T, Id
         matched
     }
 
-    /// Captures the current column order, hidden columns, and primary sort column.
-    pub fn snapshot_config(&self) -> TableConfig<Id> {
+    /// Returns the domain row IDs of all currently expanded tree branch rows
+    /// in top-down pre-order.
+    ///
+    /// Returns an empty `Vec` in `Flat` mode or when no `row_id` extractor was
+    /// configured via [`Self::with_row_id`].
+    pub fn expanded_row_ids(&self) -> Vec<R> {
+        let Some(extract_id) = self.inner.row_id.as_ref() else {
+            return Vec::new();
+        };
+        let list = self.inner.selection.upcast_ref::<gio::ListModel>();
+        let n = gio::prelude::ListModelExt::n_items(list);
+        let mut expanded = Vec::new();
+
+        for pos in 0..n {
+            let Some(obj) = gio::prelude::ListModelExt::item(list, pos) else {
+                continue;
+            };
+            let (Some(list_row), Some(item)) = extract_row::<T>(&obj) else {
+                continue;
+            };
+            if list_row.is_expanded() {
+                expanded.push(extract_id(&item));
+            }
+        }
+
+        expanded
+    }
+
+    /// Collapses any branches not in `target_ids` and expands matching branches
+    /// top-down so nested subtrees open cleanly in a single pass.
+    pub fn set_expanded_row_ids(&self, target_ids: &[R]) {
+        let Some(extract_id) = self.inner.row_id.as_ref() else {
+            return;
+        };
+        let wanted: HashSet<&R> = target_ids.iter().collect();
+        let list = self.inner.selection.upcast_ref::<gio::ListModel>();
+
+        // Collapse branches that should no longer be expanded (walk backwards so
+        // collapsing a parent does not shift earlier indices).
+        let mut pos = gio::prelude::ListModelExt::n_items(list);
+        while pos > 0 {
+            pos -= 1;
+            let Some(obj) = gio::prelude::ListModelExt::item(list, pos) else {
+                continue;
+            };
+            let (Some(list_row), Some(item)) = extract_row::<T>(&obj) else {
+                continue;
+            };
+            if list_row.is_expanded() && !wanted.contains(&extract_id(&item)) {
+                list_row.set_expanded(false);
+            }
+        }
+
+        if wanted.is_empty() {
+            return;
+        }
+
+        // Expand matching branches top-down: expanding a parent inserts its children
+        // immediately after `pos`, so the forward loop visits nested children too.
+        let mut idx = 0;
+        while idx < gio::prelude::ListModelExt::n_items(list) {
+            if let Some(obj) = gio::prelude::ListModelExt::item(list, idx)
+                && let (Some(list_row), Some(item)) = extract_row::<T>(&obj)
+                && list_row.is_expandable()
+                && !list_row.is_expanded()
+                && wanted.contains(&extract_id(&item))
+            {
+                list_row.set_expanded(true);
+            }
+            idx += 1;
+        }
+    }
+
+    /// Captures the complete serializable view memento: column order, hidden
+    /// columns, primary sort state, expanded tree branches, selected domain row
+    /// IDs, and horizontal/vertical scroll offsets.
+    pub fn snapshot_memento(&self) -> TableMemento<Id, R> {
         let ordered = self.columns();
         let column_order = ordered.iter().map(|entry| entry.id.clone()).collect();
         let hidden_columns = ordered
@@ -526,20 +601,29 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> TreeTable<T, Id
             .collect();
 
         let (sort_column, sort_ascending) = self.active_sort_state();
-        TableConfig {
+        let expanded_rows = self.expanded_row_ids();
+        let selected_rows = self.selected_row_ids();
+        let hadjustment = self.inner.view.hadjustment().map_or(0.0, |adj| adj.value());
+        let vadjustment = self.inner.view.vadjustment().map_or(0.0, |adj| adj.value());
+
+        TableMemento {
             column_order,
             hidden_columns,
             sort_column,
             sort_ascending,
+            expanded_rows,
+            selected_rows,
+            hadjustment,
+            vadjustment,
         }
     }
 
-    /// Reconciles `cfg` via [`normalize_layout`] and applies order, visibility,
-    /// and primary sort column to the live `gtk::ColumnView`.
-    pub fn apply_config(&self, cfg: &TableConfig<Id>) {
+    /// Restores column layout, sorting, branch expansion, row selection, and
+    /// scroll offsets from `memento`.
+    pub fn apply_memento(&self, memento: &TableMemento<Id, R>) {
         let known_ids: Vec<Id> = self.inner.registered.iter().map(|r| r.id.clone()).collect();
         let pinned_id = self.inner.pin.as_ref().map(PinnedColumn::id);
-        let plan = normalize_layout(pinned_id, &known_ids, cfg);
+        let plan = normalize_layout(pinned_id, &known_ids, memento);
 
         for (pos, id) in plan.column_order.iter().enumerate() {
             if let Some(reg) = self.inner.registered.iter().find(|r| &r.id == id) {
@@ -566,6 +650,40 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> TreeTable<T, Id
                     .sort_by_column(None::<&gtk::ColumnViewColumn>, gtk::SortType::Ascending);
             }
         }
+
+        if self.inner.row_id.is_some() {
+            self.set_expanded_row_ids(&memento.expanded_rows);
+            self.select_row_ids(&memento.selected_rows);
+        }
+
+        // Defer scroll offset restoration one idle tick so GTK's ListView finishes
+        // measuring the newly sorted/expanded rows and updating adjustment bounds.
+        let view_weak = self.inner.view.downgrade();
+        let target_h = memento.hadjustment;
+        let target_v = memento.vadjustment;
+        glib::idle_add_local_once(move || {
+            let Some(view) = view_weak.upgrade() else {
+                return;
+            };
+            if let Some(hadj) = view.hadjustment() {
+                let max_h = (hadj.upper() - hadj.page_size()).max(hadj.lower());
+                hadj.set_value(target_h.clamp(hadj.lower(), max_h));
+            }
+            if let Some(vadj) = view.vadjustment() {
+                let max_v = (vadj.upper() - vadj.page_size()).max(vadj.lower());
+                vadj.set_value(target_v.clamp(vadj.lower(), max_v));
+            }
+        });
+    }
+
+    /// Backward-compatible alias for [`Self::snapshot_memento`].
+    pub fn snapshot_config(&self) -> TableMemento<Id, R> {
+        self.snapshot_memento()
+    }
+
+    /// Backward-compatible alias for [`Self::apply_memento`].
+    pub fn apply_config(&self, cfg: &TableMemento<Id, R>) {
+        self.apply_memento(cfg);
     }
 
     fn active_sort_state(&self) -> (Option<Id>, bool) {
@@ -722,6 +840,7 @@ fn header_widget(view: &gtk::ColumnView) -> Option<gtk::Widget> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::spec::TableConfig;
 
     #[test]
     fn tampered_tree_config_keeps_pinned_column_first_and_visible() {
@@ -736,6 +855,7 @@ mod tests {
             hidden_columns: vec!["name".to_owned(), "size".to_owned(), "ghost".to_owned()],
             sort_column: Some("size".to_owned()),
             sort_ascending: false,
+            ..Default::default()
         };
 
         let plan = normalize_layout(Some(&"name".to_owned()), &known, &tampered);
@@ -753,6 +873,7 @@ mod tests {
             hidden_columns: vec!["name".to_owned()],
             sort_column: Some("kind".to_owned()),
             sort_ascending: true,
+            ..Default::default()
         };
 
         let plan = normalize_layout(None, &known, &cfg);
@@ -770,6 +891,7 @@ mod tests {
             hidden_columns: vec![10, 30],
             sort_column: Some(30),
             sort_ascending: false,
+            ..Default::default()
         };
 
         let plan = normalize_layout(Some(&10), &known, &cfg);

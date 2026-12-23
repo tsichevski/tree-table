@@ -31,18 +31,20 @@
 //!    rebuilds `TreeTable<DemoItem, String, u64>`, replaces the child inside
 //!    `gtk::ScrolledWindow`, attaches a fresh [`build_column_picker`] popover
 //!    to the toolbar `gtk::MenuButton`, and wires `connect_selection_changed`.
-//! 5. **Config & row-ID selection snapshot / tampered restore**: Clicking `Restore`
-//!    before saving a snapshot applies a deliberately tampered `TableConfig` that
-//!    tries to hide `"name"` and place it last—showing that column `0` stays pinned
-//!    in `Tree` mode and moves/hides freely in `Flat` mode—and selects rows by
-//!    domain `u64` ID via `select_row_ids`.
+//! 5. **Full [`TableMemento`] snapshot & tampered restore**: Clicking `Snapshot`
+//!    captures column order, hidden columns, sort column/direction, expanded
+//!    tree branches, selected domain row IDs, and horizontal/vertical scroll
+//!    offsets into a single `TableMemento<String, u64>` via `snapshot_memento()`.
+//!    Clicking `Restore` before saving a snapshot applies a tampered memento
+//!    that tries to hide `"name"`, expands `"src"` (`id=1`), selects rows `[101, 3]`,
+//!    and scrolls down.
 
 use std::cell::RefCell;
 use std::rc::Rc;
 
 use gtk::{gio, glib, prelude::*, subclass::prelude::*};
 use tree_table::{
-    ColumnSpec, SelectionMode, TableConfig, TableMode, TreeTable, build_column_picker,
+    ColumnSpec, SelectionMode, TableMemento, TableMode, TreeTable, build_column_picker,
     spec::TableStyle,
 };
 
@@ -854,8 +856,8 @@ fn demo_columns() -> Vec<ColumnSpec<DemoItem>> {
 }
 
 /// Baseline layout applied when clicking the `Reset` button.
-fn default_config() -> TableConfig {
-    TableConfig {
+fn default_memento() -> TableMemento<String, u64> {
+    TableMemento {
         column_order: vec![
             "name".to_owned(),
             "kind".to_owned(),
@@ -870,6 +872,10 @@ fn default_config() -> TableConfig {
         hidden_columns: vec!["notes".to_owned()],
         sort_column: None,
         sort_ascending: true,
+        expanded_rows: Vec::new(),
+        selected_rows: Vec::new(),
+        hadjustment: 0.0,
+        vadjustment: 0.0,
     }
 }
 
@@ -909,19 +915,13 @@ fn selection_mode_label(mode: SelectionMode) -> &'static str {
     }
 }
 
-/// Memento capturing both column layout and domain row-ID selection.
-struct DemoMemento {
-    config: TableConfig,
-    selected_ids: Vec<u64>,
-}
-
 /// Builds the main application window, toolbar controls, scroll container, and status bar.
 fn build_ui(app: &gtk::Application) {
     // GTK runs all widget signals on the main thread, so `Rc<RefCell<_>>` provides
     // shared mutable ownership across UI callbacks without locking overhead.
     let active_table: Rc<RefCell<TreeTable<DemoItem, String, u64>>> =
         Rc::new(RefCell::new(create_table(true, SelectionMode::Multi)));
-    let saved_memento: Rc<RefCell<Option<DemoMemento>>> = Rc::new(RefCell::new(None));
+    let saved_memento: Rc<RefCell<Option<TableMemento<String, u64>>>> = Rc::new(RefCell::new(None));
 
     let scroller = gtk::ScrolledWindow::builder()
         .hexpand(true)
@@ -1091,14 +1091,13 @@ fn build_ui(app: &gtk::Application) {
         let saved_memento = Rc::clone(&saved_memento);
         let status = status.clone();
         snapshot_btn.connect_clicked(move |_| {
-            let table = active_table.borrow();
-            let memento = DemoMemento {
-                config: table.snapshot_config(),
-                selected_ids: table.selected_row_ids(),
-            };
+            let memento = active_table.borrow().snapshot_memento();
             status.set_label(&format!(
-                "Saved memento: ids={:?}, cfg={:?}",
-                memento.selected_ids, memento.config
+                "Saved memento: expanded={:?}, selected={:?}, scroll=({:.0}, {:.0})",
+                memento.expanded_rows,
+                memento.selected_rows,
+                memento.hadjustment,
+                memento.vadjustment,
             ));
             *saved_memento.borrow_mut() = Some(memento);
         });
@@ -1108,10 +1107,8 @@ fn build_ui(app: &gtk::Application) {
         let active_table = Rc::clone(&active_table);
         let status = status.clone();
         reset_btn.connect_clicked(move |_| {
-            let table = active_table.borrow();
-            table.apply_config(&default_config());
-            table.select_row_ids(&[]);
-            status.set_label("Reset columns to default layout and cleared selection");
+            active_table.borrow().apply_memento(&default_memento());
+            status.set_label("Reset columns, expansion, selection, and scroll");
         });
     }
 
@@ -1122,15 +1119,18 @@ fn build_ui(app: &gtk::Application) {
         restore_btn.connect_clicked(move |_| {
             let table = active_table.borrow();
             if let Some(memento) = saved_memento.borrow().as_ref() {
-                table.apply_config(&memento.config);
-                let matched = table.select_row_ids(&memento.selected_ids);
+                table.apply_memento(memento);
                 status.set_label(&format!(
-                    "Restored snapshot ({matched}/{} selected rows matched)",
-                    memento.selected_ids.len()
+                    "Restored memento (expanded={:?}, selected={:?}, scroll=({:.0}, {:.0}))",
+                    memento.expanded_rows,
+                    memento.selected_rows,
+                    memento.hadjustment,
+                    memento.vadjustment,
                 ));
             } else {
-                // Deliberately moves and hides `"name"` to verify pin enforcement in Tree mode.
-                let tampered = TableConfig {
+                // Deliberately moves and hides `"name"` to verify pin enforcement in Tree mode,
+                // expands `"src"` (`id=1`), and selects child `101` + root `3`.
+                let tampered = TableMemento {
                     column_order: vec![
                         "size".to_owned(),
                         "modified".to_owned(),
@@ -1140,12 +1140,13 @@ fn build_ui(app: &gtk::Application) {
                     hidden_columns: vec!["name".to_owned()],
                     sort_column: Some("modified".to_owned()),
                     sort_ascending: false,
+                    expanded_rows: vec![1],
+                    selected_rows: vec![101, 3],
+                    hadjustment: 0.0,
+                    vadjustment: 40.0,
                 };
-                table.apply_config(&tampered);
-                let matched = table.select_row_ids(&[2, 3]);
-                status.set_label(&format!(
-                    "Applied tampered config & selected ids [2, 3] ({matched} matched)"
-                ));
+                table.apply_memento(&tampered);
+                status.set_label("Applied tampered memento (expanded=[1], selected=[101, 3])");
             }
         });
     }

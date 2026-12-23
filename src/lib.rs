@@ -13,7 +13,7 @@
 //! `tree-table` encapsulates that pipeline behind a small declarative API:
 //!
 //! - [`spec`]: [`TableMode`], [`SelectionMode`], [`ColumnId`], [`RowId`],
-//!   [`ColumnSpec`], [`TableStyle`], and [`TableConfig`].
+//!   [`ColumnSpec`], [`TableStyle`], [`TableMemento`], and [`TableConfig`].
 //! - [`model`]: Unified `Flat` and `Tree` model/sorter pipeline (`bind_model`)
 //!   plus row-unwrapping helpers (`extract_item`, `extract_row`).
 //! - [`pin`]: Index-`0` lock ([`PinnedColumn`]) installed in `TableMode::Tree`
@@ -35,6 +35,6 @@ pub use picker::build_column_picker;
 pub use pin::PinnedColumn;
 pub use spec::{
     BindCellFn, ChildrenFn, ColumnId, ColumnSpec, MakeCellFn, RowId, RowIdFn, SelectionMode,
-    TableConfig, TableMode, TableStyle,
+    TableConfig, TableMemento, TableMode, TableStyle,
 };
 pub use widget::{ColumnEntry, NormalizedLayout, TreeTable, normalize_layout, render_table_css};

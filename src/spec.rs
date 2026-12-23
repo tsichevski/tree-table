@@ -2,7 +2,7 @@
 //!
 //! Callers describe columns once with [`ColumnSpec<T, Id>`], choose a
 //! hierarchy mode ([`TableMode`]) and selection mode ([`SelectionMode`]), and
-//! persist user customizations with [`TableConfig<Id>`] and [`TableStyle`].
+//! persist user customizations with [`TableMemento<Id, R>`] and [`TableStyle`].
 //!
 //! # Generic Column Identifiers (`Id: ColumnId = String`)
 //!
@@ -84,11 +84,11 @@ pub enum SelectionMode {
 
 /// Declarative specification for a single column in [`crate::TreeTable`].
 pub struct ColumnSpec<T: glib::object::IsA<glib::Object>, Id: ColumnId = String> {
-    /// Stable caller-assigned identifier used in [`TableConfig`] and lookups.
+    /// Stable caller-assigned identifier used in [`TableMemento`] and lookups.
     pub id: Id,
     /// Header title text shown in the column header bar.
     pub title: String,
-    /// Initial visibility when no saved [`TableConfig`] overrides it.
+    /// Initial visibility when no saved [`TableMemento`] overrides it.
     pub default_visible: bool,
     /// Whether users can drag the right header border to resize the column.
     pub resizable: bool,
@@ -166,9 +166,10 @@ pub struct TableStyle {
     pub cell_vertical_padding: Option<i32>,
 }
 
-/// Snapshot of user-configurable column layout and sort state.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub struct TableConfig<Id: ColumnId = String> {
+/// Complete serializable view memento: column layout, sort state, expanded
+/// branches, selected domain row IDs, and horizontal/vertical scroll offsets.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct TableMemento<Id: ColumnId = String, R: RowId = ()> {
     /// Column IDs ordered left-to-right.
     pub column_order: Vec<Id>,
     /// Column IDs currently hidden from display.
@@ -177,4 +178,19 @@ pub struct TableConfig<Id: ColumnId = String> {
     pub sort_column: Option<Id>,
     /// `true` for ascending order, `false` for descending order.
     pub sort_ascending: bool,
+    /// Domain IDs of expanded tree branch rows (top-down pre-order).
+    #[serde(default)]
+    pub expanded_rows: Vec<R>,
+    /// Domain IDs of currently selected rows.
+    #[serde(default)]
+    pub selected_rows: Vec<R>,
+    /// Horizontal scroll offset (`GtkScrollable:hadjustment` value).
+    #[serde(default)]
+    pub hadjustment: f64,
+    /// Vertical scroll offset (`GtkScrollable:vadjustment` value).
+    #[serde(default)]
+    pub vadjustment: f64,
 }
+
+/// Backward-compatible alias for layout-only mementos without domain row IDs.
+pub type TableConfig<Id = String> = TableMemento<Id, ()>;

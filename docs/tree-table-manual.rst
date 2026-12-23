@@ -1,48 +1,37 @@
-=======================
-tree-table User Manual
-=======================
+=====================
+tree-table User Guide
+=====================
 
-``tree-table`` provides a unified configurable table widget built on
-``gtk::ColumnView`` (``gtk4 = "0.11"``, feature ``v4_12``) for Rust
-``edition = "2024"``. It supports both flat single-level tables
-(``TableMode::Flat``) and hierarchical tree tables (``TableMode::Tree``)
-using a single column definition list.
+``tree-table`` provides a unified, configurable table and tree-table widget for
+``gtk4-rs`` (``gtk4 = "0.11"``, feature ``v4_12`` or newer, Rust 2024 edition).
+It wraps ``gtk::ColumnView`` so the same column definitions can render either a
+flat table (``TableMode::Flat``) or an expandable hierarchy
+(``TableMode::Tree``).
 
-Setup and Dependencies
-----------------------
+Dependencies & Setup
+--------------------
 
-Add ``tree-table`` (or copy its modules) alongside ``gtk4`` with at least
-the ``v4_12`` feature enabled for ``gtk::ColumnViewCell``:
+Add ``gtk4`` (with at least ``v4_12`` for ``gtk::ColumnViewCell``) and
+``serde`` to ``Cargo.toml``:
 
 .. code-block:: toml
 
-   [package]
-   name = "my-app"
-   version = "0.1.0"
-   edition = "2024"
-   rust-version = "1.100"
-
    [dependencies]
-   gtk = { package = "gtk4", version = "0.11", features = ["v4_12"] }
-   tree-table = { path = "../tree-table", features = ["serde"] }
-
-Enable the optional ``serde`` feature when persisting ``TableConfig``
-values to JSON, TOML, or another serde-supported format.
+   gtk4 = { version = "0.11", features = ["v4_12"] }
+   serde = { version = "1", features = ["derive"] }
 
 Defining a GObject Row Model
 ----------------------------
 
-GTK 4 list models (``gio::ListStore``, ``gtk::TreeListModel``,
-``gtk::SortListModel``) operate on ``glib::Object`` subclasses and read
-sortable fields through ``gtk::PropertyExpression``. Store mutable fields
-in ``RefCell`` or ``Cell`` inside ``mod imp`` and expose an optional child
-``gio::ListStore`` for branch rows in ``TableMode::Tree``:
+``gio::ListStore`` and ``gtk::PropertyExpression`` operate on ``glib::Object``
+subclasses. Define your domain row type with ``mod imp`` + ``glib::wrapper!``,
+exposing sortable fields as GObject properties and storing optional child
+``gio::ListStore`` instances in a ``RefCell``:
 
 .. code-block:: rust
 
    use std::cell::{Cell, RefCell};
    use std::sync::OnceLock;
-
    use gtk4 as gtk;
    use gtk::{gio, glib, prelude::*, subclass::prelude::*};
 
@@ -51,6 +40,7 @@ in ``RefCell`` or ``Cell`` inside ``mod imp`` and expose an optional child
 
        #[derive(Default)]
        pub struct NodeItem {
+           pub id: Cell<u64>,
            pub name: RefCell<String>,
            pub modified: Cell<i64>,
            pub children: RefCell<Option<gio::ListStore>>,
@@ -67,6 +57,7 @@ in ``RefCell`` or ``Cell`` inside ``mod imp`` and expose an optional child
                static PROPS: OnceLock<Vec<glib::ParamSpec>> = OnceLock::new();
                PROPS.get_or_init(|| {
                    vec![
+                       glib::ParamSpecUInt64::builder("id").build(),
                        glib::ParamSpecString::builder("name").build(),
                        glib::ParamSpecInt64::builder("modified").build(),
                    ]
@@ -75,6 +66,7 @@ in ``RefCell`` or ``Cell`` inside ``mod imp`` and expose an optional child
 
            fn property(&self, _id: usize, pspec: &glib::ParamSpec) -> glib::Value {
                match pspec.name() {
+                   "id" => self.id.get().to_value(),
                    "name" => self.name.borrow().to_value(),
                    "modified" => self.modified.get().to_value(),
                    other => unimplemented!("unknown property: {other}"),
@@ -83,6 +75,7 @@ in ``RefCell`` or ``Cell`` inside ``mod imp`` and expose an optional child
 
            fn set_property(&self, _id: usize, value: &glib::Value, pspec: &glib::ParamSpec) {
                match pspec.name() {
+                   "id" => self.id.set(value.get().unwrap()),
                    "name" => *self.name.borrow_mut() = value.get().unwrap(),
                    "modified" => self.modified.set(value.get().unwrap()),
                    other => unimplemented!("unknown property: {other}"),
@@ -95,93 +88,22 @@ in ``RefCell`` or ``Cell`` inside ``mod imp`` and expose an optional child
        pub struct NodeItem(ObjectSubclass<imp::NodeItem>);
    }
 
-   impl NodeItem {
-       pub fn new(name: &str, modified: i64, children: Option<gio::ListStore>) -> Self {
-           let obj: Self = glib::Object::builder()
-               .property("name", name)
-               .property("modified", modified)
-               .build();
-           *obj.imp().children.borrow_mut() = children;
-           obj
-       }
+Declaring Columns & Tooltips
+----------------------------
 
-       pub fn name(&self) -> String {
-           self.property("name")
-       }
+Describe columns with ``ColumnSpec<T, Id>``. By default ``Id`` is ``String``,
+but any ``Clone + Eq + Hash + Debug + Display + 'static`` type (such as ``u32``
+or an ``enum`` implementing ``Display``) can be used.
 
-       pub fn modified(&self) -> i64 {
-           self.property("modified")
-       }
+Each ``ColumnSpec::new`` call takes:
 
-       pub fn children(&self) -> Option<gio::ListStore> {
-           self.imp().children.borrow().clone()
-       }
-   }
-
-Choosing Column Identifiers
----------------------------
-
-``ColumnSpec<T, Id>``, ``TableConfig<Id>``, ``ColumnEntry<Id>``,
-``PinnedColumn<Id>``, and ``TreeTable<T, Id>`` default ``Id`` to
-``String``. Any type implementing ``ColumnId``
-(``Clone + Eq + Hash + Debug + 'static``) works without changing the GTK
-layer:
-
-.. list-table::
-   :header-rows: 1
-
-   * - Identifier Type
-     - Strengths
-     - Trade-Offs
-   * - ``String`` (default)
-     - Human-readable in serialized configs; tolerant of schema additions
-     - Heap allocation per identifier copy
-   * - ``u32`` or ``i32``
-     - ``Copy`` and compact in memory
-     - Saved configs break if numeric IDs are renumbered later
-   * - Custom ``enum``
-     - Exhaustive compile-time checking; ``Copy`` and self-documenting
-     - Requires deriving ``Serialize`` / ``Deserialize`` when persisting
-
-
-
-Choosing Row Identifiers
-------------------------
-
-TreeTable<T, Id, R> defaults R to () (no row ID extraction).
-Any type implementing RowId (Clone + Eq + Hash + Debug + 'static)
-works without changing the GTK layer; the type is used to identify rows
-by stable ID, enabling selected_row_ids(), select_row_id(), and
-select_row_ids().
-
-.. list-table::
-  :header-rows: 1
-
-  * - Identifier Type
-    - Strengths
-    - Trade-Offs
-  * - () (default)
-    - No row ID extraction; selection is by position only
-    - Simpler code when row-level selection isn't needed
-  * - u32 or i32
-    - Compact in memory; fast comparison
-    - Saved configs break if numeric IDs are renumbered later
-  * - Custom ``enum``
-    - Exhaustive compile-time checking; ``Copy`` and self-documenting
-    - Requires deriving Serialize / Deserialize when persisting
-
-Declaring Columns and Sorters
------------------------------
-
-Describe each column once with ``ColumnSpec::new``. Annotate the second
-closure parameter (``item: &NodeItem``) so ``rustc`` knows ``T`` before
-resolving method calls inside the binder closure. Avoid setting
-``.expand(true)`` solely on column ``0`` if users need to drag-resize
-column ``0`` freely.
-
-For date or timestamp columns, store Unix epoch seconds as an ``i64``
-property, attach ``gtk::NumericSorter`` for chronological sorting, and
-format the timestamp for display inside ``bind_cell``:
+1. ``id``: Stable identifier used in ``TableMemento`` and column lookup methods.
+2. ``title``: Text displayed in the column header button.
+3. ``make_cell``: Closure allocating an unbound ``gtk::Widget`` once per cell slot.
+4. ``bind_cell``: Closure updating the widget when bound to ``&T``.
+5. ``tooltip_text``: ``Option<Box<dyn Fn(&T) -> String + 'static>>`` setting a
+   dynamic hover tooltip on ``gtk::Label`` cells when bound (pass ``None`` to
+   disable tooltips for that column).
 
 .. code-block:: rust
 
@@ -189,162 +111,193 @@ format the timestamp for display inside ``bind_cell``:
    use gtk::prelude::*;
    use tree_table::ColumnSpec;
 
-   #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-   enum ColId {
-       Name,
-       Modified,
-   }
-
-   fn make_label(width_chars: i32) -> gtk::Widget {
+   fn make_label(xalign: f32, width_chars: i32) -> gtk::Widget {
        gtk::Label::builder()
-           .xalign(0.0)
+           .xalign(xalign)
            .width_chars(width_chars)
            .ellipsize(gtk::pango::EllipsizeMode::End)
            .build()
            .upcast()
    }
 
-   fn build_columns() -> Vec<ColumnSpec<NodeItem, ColId>> {
+   fn columns() -> Vec<ColumnSpec<NodeItem>> {
        let name_expr = gtk::PropertyExpression::new(
            NodeItem::static_type(),
            gtk::Expression::NONE,
            "name",
        );
-       let modified_expr = gtk::PropertyExpression::new(
-           NodeItem::static_type(),
-           gtk::Expression::NONE,
-           "modified",
-       );
 
        vec![
            ColumnSpec::new(
-               ColId::Name,
+               "name",
                "Name",
-               || make_label(20),
+               || make_label(0.0, 20),
                |w, item: &NodeItem| {
                    if let Some(label) = w.downcast_ref::<gtk::Label>() {
-                       label.set_label(&item.name());
+                       label.set_label(&item.property::<String>("name"));
                    }
                },
+               Some(Box::new(|item: &NodeItem| {
+                   format!("Full name: {}", item.property::<String>("name"))
+               })),
            )
            .sorter(gtk::StringSorter::new(Some(name_expr))),
            ColumnSpec::new(
-               ColId::Modified,
+               "modified",
                "Modified",
-               || make_label(17),
+               || make_label(0.0, 17),
                |w, item: &NodeItem| {
                    if let Some(label) = w.downcast_ref::<gtk::Label>() {
-                       let formatted = gtk::glib::DateTime::from_unix_local(item.modified())
+                       let ts = item.property::<i64>("modified");
+                       let text = gtk::glib::DateTime::from_unix_local(ts)
                            .and_then(|dt| dt.format("%Y-%m-%d %H:%M"))
                            .map(|s| s.to_string())
-                           .unwrap_or_else(|_| "-".to_owned());
-                       label.set_label(&formatted);
+                           .unwrap_or_else(|_| "—".to_owned());
+                       label.set_label(&text);
                    }
                },
+               None,
            )
-           .sorter(gtk::NumericSorter::new(Some(modified_expr))),
+           .default_visible(false),
        ]
    }
 
-Constructing Tree and Flat Tables
----------------------------------
+.. note::
 
-Pass ``TableMode::Tree`` for hierarchical data or ``TableMode::Flat`` for a
-plain table. Use ``TreeTable::new`` for ``SelectionMode::Single``, or
-``TreeTable::with_selection`` to choose ``SelectionMode::Multi``:
+   Avoid setting ``.expand(true)`` on a single column if you want users to
+   resize that column interactively: GTK distributes all remaining horizontal
+   slack across expanding columns on every allocation pass.
+
+Constructing ``TreeTable``
+--------------------------
+
+Three constructors cover progressively richer setups:
+
+- ``TreeTable::new(root, mode, columns)``: Uses ``SelectionMode::Single`` and
+  no domain row-ID extractor (``R = ()``).
+- ``TreeTable::with_selection(root, mode, selection_mode, columns)``: Chooses
+  ``SelectionMode::Single`` or ``SelectionMode::Multi``.
+- ``TreeTable::with_row_id(root, mode, selection_mode, columns, row_id_fn)``:
+  Attaches a domain row-ID extractor ``Fn(&T) -> R`` so selection and tree
+  expansion can be saved and restored by stable domain IDs.
 
 .. code-block:: rust
 
-   use tree_table::{SelectionMode, TableMode, TreeTable, build_column_picker};
+   use gtk4 as gtk;
+   use gtk::{gio, prelude::*};
+   use tree_table::{SelectionMode, TableMode, TreeTable};
 
-   let tree_table: TreeTable<NodeItem, ColId> = TreeTable::with_selection(
+   let table: TreeTable<NodeItem, String, u64> = TreeTable::with_row_id(
        root_store,
        TableMode::Tree {
-           children: Box::new(|node: &NodeItem| node.children().map(|s| s.upcast())),
+           children: Box::new(|item: &NodeItem| {
+               item.imp().children.borrow().clone().map(|s| s.upcast())
+           }),
        },
        SelectionMode::Multi,
-       build_columns(),
+       columns(),
+       |item: &NodeItem| item.property::<u64>("id"),
    );
 
+   // Embed `table.widget()` inside a `gtk::ScrolledWindow`.
    let scroller = gtk::ScrolledWindow::builder()
        .hexpand(true)
        .vexpand(true)
-       .child(tree_table.widget())
+       .child(table.widget())
        .build();
 
-   let menu_button = gtk::MenuButton::builder()
+In ``TableMode::Tree``, column ``0`` automatically hosts ``gtk::TreeExpander``
+and is pinned against reordering, removal, and hiding. In ``TableMode::Flat``,
+column ``0`` is unlocked.
+
+Selection & Branch Expansion by Domain ID
+-----------------------------------------
+
+When constructed with ``TreeTable::with_row_id``, rows can be queried and
+controlled by domain ID ``R`` regardless of active sort order or branch depth:
+
+- ``selected_row_ids(&self) -> Vec<R>``: Returns domain IDs of all selected rows.
+- ``select_row_id(&self, id: &R) -> bool``: Selects a single visible row
+  matching ``id`` (clearing any prior selection) and returns ``true`` if found.
+- ``select_row_ids(&self, ids: &[R]) -> usize``: Atomically replaces the
+  selection with all visible rows matching ``ids`` and returns the match count.
+- ``expanded_row_ids(&self) -> Vec<R>``: Returns domain IDs of all expanded
+  branches in top-down pre-order.
+- ``set_expanded_row_ids(&self, ids: &[R])``: Collapses branches omitted from
+  ``ids`` and expands matching branches top-down in a single forward pass.
+
+For direct GObject access without row IDs, use ``selected_item(&self) -> Option<T>``
+and ``selected_items(&self) -> Vec<T>``.
+
+Persisting View State with ``TableMemento``
+-------------------------------------------
+
+``TableMemento<Id, R>`` derives ``serde::Serialize`` and ``serde::Deserialize``
+and captures the complete user view state:
+
+- ``column_order: Vec<Id>``
+- ``hidden_columns: Vec<Id>``
+- ``sort_column: Option<Id>`` and ``sort_ascending: bool``
+- ``expanded_rows: Vec<R>``
+- ``selected_rows: Vec<R>``
+- ``hadjustment: f64`` and ``vadjustment: f64``
+
+.. code-block:: rust
+
+   // Capture current layout, sort, expansion, selection, and scroll offsets:
+   let memento = table.snapshot_memento();
+   let json = serde_json::to_string_pretty(&memento)?;
+
+   // Later, restore into a freshly populated table:
+   let restored: tree_table::TableMemento<String, u64> = serde_json::from_str(&json)?;
+   table.apply_memento(&restored);
+
+``apply_memento`` reconciles unknown or missing column IDs safely via
+``normalize_layout``, enforces column-``0`` pinning in ``Tree`` mode, expands
+saved branches top-down before selecting ``selected_rows``, and defers
+``hadjustment`` / ``vadjustment`` restoration by one main-loop idle tick so
+``gtk::ListView`` finishes measuring rows before clamping scroll bounds.
+
+Per-Instance Styling with ``TableStyle``
+----------------------------------------
+
+``TableStyle`` applies scoped CSS rules (``columnview.tree-table-<n>``) to a
+single ``TreeTable`` instance via ``gtk::CssProvider`` and removes the
+provider automatically when the ``TreeTable`` is dropped:
+
+.. code-block:: rust
+
+   use tree_table::TableStyle;
+
+   table.set_style(&TableStyle {
+       font_size_pt: Some(11.0),
+       row_min_height: Some(28),
+       cell_vertical_padding: Some(2),
+   });
+
+   // Reset back to the active GTK theme defaults:
+   table.set_style(&TableStyle::default());
+
+Column Chooser Popover
+----------------------
+
+Attach ``build_column_picker(&table)`` to a ``gtk::MenuButton`` to let users
+toggle visibility and reorder columns interactively:
+
+.. code-block:: rust
+
+   let columns_button = gtk::MenuButton::builder()
        .label("Columns")
-       .popover(&build_column_picker(&tree_table))
+       .popover(&tree_table::build_column_picker(&table))
        .build();
 
-Mode differences for column ``0``:
-
-* In ``TableMode::Tree``, column ``0`` wraps its cell widget inside
-  ``gtk::TreeExpander`` and installs ``PinnedColumn``. Column ``0`` stays
-  visible at position ``0``, cannot be removed or hidden, and appears
-  checked and insensitive inside ``build_column_picker``.
-* In ``TableMode::Flat``, no expander or pin is installed. Every column,
-  including column ``0``, can be reordered across ``0..`` and hidden.
-
-Reading Selection State
------------------------
-
-Connect to ``selection-changed`` on ``table.selection()``, which works in
-both ``Single`` and ``Multi`` selection modes. ``selected_item()`` and
-``selected_items()`` unwrap ``gtk::TreeListRow`` automatically in tree
-mode:
-
-.. code-block:: rust
-
-   let table_ref = tree_table.clone();
-   tree_table
-       .selection()
-       .connect_selection_changed(move |_, _, _| {
-           let names: Vec<String> = table_ref
-               .selected_items()
-               .into_iter()
-               .map(|item| item.name())
-               .collect();
-           println!("Selected: {names:?}");
-       });
-
-Persisting and Restoring Layout Configuration
----------------------------------------------
-
-Capture the user's column order, hidden columns, and primary sort column
-with ``snapshot_config()``, and restore it later with ``apply_config()``:
-
-.. code-block:: rust
-
-   use tree_table::TableConfig;
-
-   let saved: TableConfig<ColId> = tree_table.snapshot_config();
-   tree_table.apply_config(&saved);
-
-``apply_config()`` normalizes the configuration through
-``normalize_layout()`` before touching GTK widgets:
-
-* Drops unknown column IDs and duplicate entries.
-* Appends newly added columns not listed in ``saved.column_order``.
-* In ``TableMode::Tree``, forces the pinned column ID back to index ``0``
-  and removes it from ``hidden_columns``.
-* In ``TableMode::Flat``, honors the requested order and visibility for
-  all columns including index ``0``.
-
-Running Tests and Diagnostics
------------------------------
-
-Run pure-Rust layout normalization unit tests without a display server:
+Testing
+-------
 
 .. code-block:: bash
 
+   # Pure-Rust unit tests (layout normalization & CSS rendering)
    cargo test --lib
-   cargo check --all-targets --features serde
 
-Run headless GTK integration tests and the interactive demo with
-``G_DEBUG=fatal-criticals`` so any GLib warning or critical fails fast:
-
-.. code-block:: bash
-
+   # Headless GTK 4 integration tests
    G_DEBUG=fatal-criticals xvfb-run -a cargo test --test gtk_widget
-   G_DEBUG=fatal-criticals cargo run --example demo

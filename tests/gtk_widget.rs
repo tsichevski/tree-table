@@ -17,19 +17,20 @@
 //! G_DEBUG=fatal-criticals xvfb-run -a cargo test --test gtk_widget
 //! ```
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::OnceLock;
 
 use gtk::{gio, glib, prelude::*, subclass::prelude::*};
 use tree_table::model::{bind_model, extract_item};
 use tree_table::pin::PinnedColumn;
-use tree_table::{ColumnSpec, SelectionMode, TableConfig, TableMode, TreeTable};
+use tree_table::{ColumnSpec, SelectionMode, TableConfig, TableMemento, TableMode, TreeTable};
 
 mod imp {
     use super::*;
 
     #[derive(Default)]
     pub struct TestNode {
+        pub id: Cell<u64>,
         pub name: RefCell<String>,
         pub children: RefCell<Option<gio::ListStore>>,
     }
@@ -43,11 +44,17 @@ mod imp {
     impl ObjectImpl for TestNode {
         fn properties() -> &'static [glib::ParamSpec] {
             static PROPERTIES: OnceLock<Vec<glib::ParamSpec>> = OnceLock::new();
-            PROPERTIES.get_or_init(|| vec![glib::ParamSpecString::builder("name").build()])
+            PROPERTIES.get_or_init(|| {
+                vec![
+                    glib::ParamSpecUInt64::builder("id").build(),
+                    glib::ParamSpecString::builder("name").build(),
+                ]
+            })
         }
 
         fn property(&self, _id: usize, pspec: &glib::ParamSpec) -> glib::Value {
             match pspec.name() {
+                "id" => self.id.get().to_value(),
                 "name" => self.name.borrow().to_value(),
                 other => unimplemented!("unknown property: {other}"),
             }
@@ -55,6 +62,9 @@ mod imp {
 
         fn set_property(&self, _id: usize, value: &glib::Value, pspec: &glib::ParamSpec) {
             match pspec.name() {
+                "id" => {
+                    self.id.set(value.get().expect("id must be a u64"));
+                }
                 "name" => {
                     *self.name.borrow_mut() = value.get().expect("name must be a String");
                 }
@@ -70,9 +80,20 @@ glib::wrapper! {
 
 impl TestNode {
     fn new(name: &str, children: Option<gio::ListStore>) -> Self {
-        let obj: Self = glib::Object::builder().property("name", name).build();
+        Self::with_id(0, name, children)
+    }
+
+    fn with_id(id: u64, name: &str, children: Option<gio::ListStore>) -> Self {
+        let obj: Self = glib::Object::builder()
+            .property("id", id)
+            .property("name", name)
+            .build();
         *obj.imp().children.borrow_mut() = children;
         obj
+    }
+
+    fn id(&self) -> u64 {
+        self.property("id")
     }
 
     fn name(&self) -> String {
@@ -267,6 +288,7 @@ fn test_flat_column_zero_unlocked_and_multi_selection() {
         hidden_columns: vec!["name".to_owned()],
         sort_column: None,
         sort_ascending: true,
+        ..Default::default()
     });
     let entries = table.columns();
     assert_eq!(entries[0].id, "extra");
@@ -321,6 +343,94 @@ fn test_live_store_mutations_and_empty_branches() {
     assert_eq!(selection.n_items(), 0);
 }
 
+fn test_row_id_selection_and_memento_roundtrip() {
+    // Two-level tree:
+    //   1: "root_a"
+    //     10: "sub_a1"
+    //       100: "leaf_a1_x"
+    //   2: "root_b"
+    //     20: "leaf_b1"
+    let sub_a1_children = gio::ListStore::new::<TestNode>();
+    sub_a1_children.append(&TestNode::with_id(100, "leaf_a1_x", None));
+
+    let root_a_children = gio::ListStore::new::<TestNode>();
+    root_a_children.append(&TestNode::with_id(10, "sub_a1", Some(sub_a1_children)));
+
+    let root_b_children = gio::ListStore::new::<TestNode>();
+    root_b_children.append(&TestNode::with_id(20, "leaf_b1", None));
+
+    let root = gio::ListStore::new::<TestNode>();
+    root.append(&TestNode::with_id(1, "root_a", Some(root_a_children)));
+    root.append(&TestNode::with_id(2, "root_b", Some(root_b_children)));
+
+    let make_tree = || {
+        TreeTable::with_row_id(
+            root.clone(),
+            TableMode::Tree {
+                children: Box::new(|node: &TestNode| node.children().map(|s| s.upcast())),
+            },
+            SelectionMode::Multi,
+            make_specs(),
+            |node: &TestNode| node.id(),
+        )
+    };
+
+    let source = make_tree();
+
+    // Expand nested path 1 -> 10, reorder/hide secondary column, and select leaf 100 + root 2.
+    source.set_expanded_row_ids(&[1, 10]);
+    assert_eq!(source.expanded_row_ids(), vec![1, 10]);
+
+    source.set_column_visible(&"extra".to_owned(), false);
+
+    let matched = source.select_row_ids(&[100, 2]);
+    assert_eq!(matched, 2);
+    assert_eq!(source.selected_row_ids(), vec![100, 2]);
+
+    // Single-row ID selection replaces prior selection and returns false when missing.
+    assert!(source.select_row_id(&10));
+    assert_eq!(source.selected_row_ids(), vec![10]);
+    assert!(!source.select_row_id(&999_999));
+    assert!(source.selected_row_ids().is_empty());
+
+    // Restore multi-selection and capture the full memento.
+    assert_eq!(source.select_row_ids(&[100, 2]), 2);
+    let mut memento: TableMemento<String, u64> = source.snapshot_memento();
+    assert_eq!(memento.column_order, vec!["name", "extra"]);
+    assert_eq!(memento.hidden_columns, vec!["extra"]);
+    assert_eq!(memento.expanded_rows, vec![1, 10]);
+    assert_eq!(memento.selected_rows, vec![100, 2]);
+
+    // Tamper with column order & hidden columns to verify pin enforcement on restore.
+    memento.column_order = vec!["extra".to_owned(), "name".to_owned()];
+    memento.hidden_columns.push("name".to_owned());
+    memento.hadjustment = 12.0;
+    memento.vadjustment = 24.0;
+
+    let restored = make_tree();
+    assert!(restored.expanded_row_ids().is_empty());
+    assert!(restored.selected_row_ids().is_empty());
+
+    restored.apply_memento(&memento);
+    drain_idle();
+
+    let entries = restored.columns();
+    assert_eq!(entries[0].id, "name");
+    assert!(entries[0].column.is_visible());
+    assert_eq!(entries[1].id, "extra");
+    assert!(!entries[1].column.is_visible());
+
+    assert_eq!(restored.expanded_row_ids(), vec![1, 10]);
+    assert_eq!(restored.selected_row_ids(), vec![100, 2]);
+
+    if let Some(hadj) = restored.widget().hadjustment() {
+        assert_eq!(hadj.value(), 0.0);
+    }
+    if let Some(vadj) = restored.widget().vadjustment() {
+        assert_eq!(vadj.value(), 0.0);
+    }
+}
+
 fn main() {
     gtk::init().expect("GTK initialization failed (run under xvfb-run)");
     test_flat_vs_tree_extraction();
@@ -328,5 +438,6 @@ fn main() {
     test_index_zero_pin_enforcement();
     test_flat_column_zero_unlocked_and_multi_selection();
     test_live_store_mutations_and_empty_branches();
+    test_row_id_selection_and_memento_roundtrip();
     println!("gtk_widget integration tests passed");
 }

@@ -1,58 +1,32 @@
-# tree-table
+# `tree-table`
 
-A configurable table and tree-table wrapper around `gtk::ColumnView` for Rust and GTK 4 (`gtk4 = "0.11"`).
+A unified, configurable table and tree-table widget for Rust and GTK 4 (`gtk4 = "0.11"`, `v4_12+`, Rust `edition = "2024"`).
 
-## Why This Exists (GTK 4 Beginner Primer)
+## Why This Crate Exists
 
-If you have used GTK 3 or other desktop toolkits, you might look for a `TreeView` or `TreeTable` widget where you insert rows directly into the widget. In GTK 4, the older `GtkTreeStore` and `GtkTreeView` APIs are deprecated. Instead, GTK 4 separates **data models**, **sorting/filtering layers**, **selection tracking**, and **recycled cell widgets**:
+GTK 4 deprecated `GtkTreeView` and `GtkTreeStore` in version 4.10 in favor of list-model-based widgets (`gio::ListModel` + `gtk::ColumnView`). Building a reusable table that supports both flat lists and expandable hierarchies requires wiring several GTK objects in a strict sequence:
 
-- **Data lives in `gio::ListModel` implementations**: Usually a `gio::ListStore` holding GObject subclasses (such as `DemoItem` in `examples/demo.rs`), because GTK sorters and property expressions read fields via GObject properties.
-- **Views recycle a small pool of widgets**: Even if a table has thousands of rows, `gtk::ColumnView` only creates enough cell widgets to fill the visible viewport. A `gtk::SignalListItemFactory` splits each cell's life into three callbacks:
-  1. `connect_setup`: Runs once to create an empty widget (for example, a `gtk::Label`).
-  2. `connect_bind`: Runs every time that widget is assigned to a visible row during startup or scrolling.
-  3. `connect_unbind`: Runs before GTK detaches the widget from a row so it can be reused (for example, clearing `TreeExpander::set_list_row(None)` so old expand/collapse state does not leak onto another row).
-- **Trees wrap rows in `gtk::TreeListRow`**: When `gtk::TreeListModel` wraps a root `gio::ListStore` with `passthrough = false`, each visible item exposed to the view is a `gtk::TreeListRow` wrapper rather than your raw item `T`. Calling `row.item()` retrieves your underlying `T`.
-- **Selection models wrap the list model**: GTK 4 supports both `gtk::SingleSelection` and `gtk::MultiSelection`. Both implement the `gtk::SelectionModel` interface (which itself extends `gio::ListModel`) and emit `selection-changed` when the selected row set changes.
+1. **`gio::ListStore`**: Holds your root `glib::Object` items.
+2. **`gtk::TreeListModel`** *(tree mode only)*: Wraps each visible node in a `gtk::TreeListRow` (`passthrough = false`) to track depth, expansion state, and child stores.
+3. **`gtk::SortListModel` + `gtk::TreeListRowSorter`**: Wraps `ColumnView::sorter()` in `TreeListRowSorter` in tree mode so clicking a column header sorts siblings within each parent level without flattening the tree.
+4. **`gtk::SelectionModel`**: Wraps the sorted model in either `gtk::SingleSelection` or `gtk::MultiSelection`.
+5. **`gtk::SignalListItemFactory` + `gtk::TreeExpander`**: Recycles row widgets (`setup` -> `bind` -> `unbind`), mounting `gtk::TreeExpander` only on column `0` in `Tree` mode.
 
-`tree-table` hides that plumbing behind declarative `ColumnSpec<T>` definitions so you can use the same column setup for both flat tables and hierarchical trees.
+`tree-table` encapsulates that pipeline behind a single declarative API so callers write column definitions once and switch between flat and tree modes cleanly.
 
 ## Features
 
-- **Unified `Flat` and `Tree` modes**: Share the same `ColumnSpec<T>` definitions across flat lists and hierarchical trees.
-- **Fixed primary column (`index 0`) in `Tree` mode only**: In `Tree` mode, column `0` hosts `gtk::TreeExpander` and is locked against reordering, removal, and hiding. In `Flat` mode, no column is locked—column `0` can be reordered and hidden like any other column.
-- **Single and multi-row selection**: `TreeTable::new` defaults to `SelectionMode::Single` (`gtk::SingleSelection`); `TreeTable::with_selection` accepts `SelectionMode::Multi` (`gtk::MultiSelection`). Both expose `selected_item() -> Option<T>` and `selected_items() -> Vec<T>`.
-- **Configurable columns**: Users can reorder, resize, sort, and toggle visibility through the column headers or the built-in column-chooser popover (`build_column_picker`).
-- **Per-level tree sorting**: Uses `gtk::TreeListRowSorter` wrapping `view.sorter()` so clicking a column header sorts siblings inside each parent branch without flattening the tree.
-- **Optional config persistence**: Gate `TableConfig` serialization (`column_order`, `hidden_columns`, `sort_column`, `sort_ascending`) behind the `serde` Cargo feature.
-
-## Requirements
-
-- **Rust**: `1.100` or newer (`edition = "2024"`)
-- **GTK 4 runtime**: `libgtk-4` `4.12` or newer (matching the enabled `gtk4` version feature)
-
-## Cargo Setup
-
-```toml
-[package]
-name = "tree-table"
-version = "0.1.0"
-edition = "2024"
-rust-version = "1.100"
-
-[features]
-default = []
-serde = ["dep:serde"]
-
-[dependencies]
-gtk = { package = "gtk4", version = "0.11", features = ["v4_12"] }
-serde = { version = "1", features = ["derive"], optional = true }
-
-[[test]]
-name = "gtk_widget"
-harness = false
-```
-
-`v4_12` is the minimum version flag needed for `gtk::ColumnViewCell`. Enable a newer flag (such as `v4_16`, `v4_18`, `v4_20`, or `v4_22`) only when your target machine has a matching or newer `libgtk-4` installed. You do not need separate `glib` or `gio` dependencies because `src/lib.rs` re-exports them directly from `gtk4` (`pub use gtk::{gio, glib};`), guaranteeing matching crate versions.
+- **Unified `Flat` and `Tree` modes**: Share identical `ColumnSpec<T, Id>` definitions across `TableMode::Flat` and `TableMode::Tree`.
+- **Generic column IDs (`Id: ColumnId = String`)**: Use `String` by default, or pass `u32`, `i32`, or a custom `Display` `enum`.
+- **Mode-scoped primary column (`index 0`)**:
+  - In `TableMode::Tree`, column `0` hosts `gtk::TreeExpander` and is locked against reordering, removal, and hiding (`PinnedColumn`).
+  - In `TableMode::Flat`, column `0` is unlocked and can be moved or hidden like any other column.
+- **Per-cell tooltips**: Optional `tooltip_text` callback on `ColumnSpec` sets dynamic hover text whenever a cell binds a row.
+- **Single and multi-row selection**: Choose `SelectionMode::Single` or `SelectionMode::Multi` via `TreeTable::with_selection` or `TreeTable::with_row_id`.
+- **Domain row-ID selection & branch expansion**: Configure a row-ID extractor (`with_row_id`) to query and restore selection (`selected_row_ids`, `select_row_id`, `select_row_ids`) and tree expansion (`expanded_row_ids`, `set_expanded_row_ids`) by stable domain IDs rather than volatile row indices.
+- **Full `serde` `TableMemento`**: Capture and restore column order, hidden columns, primary sort column/direction, expanded branches, selected domain row IDs, and horizontal/vertical scroll offsets (`snapshot_memento` / `apply_memento`).
+- **Per-instance runtime CSS styling (`TableStyle`)**: Adjust font size (`pt`), minimum row height (`px`), and vertical cell padding (`px`) per `TreeTable` instance without affecting other `ColumnView` widgets.
+- **Built-in column chooser (`build_column_picker`)**: Ready-made `gtk::Popover` for toggling column visibility and moving columns left/right.
 
 ## Project Layout
 
@@ -60,75 +34,15 @@ harness = false
 tree-table/
 ├── Cargo.toml
 ├── README.md
+├── tree-table-manual.rst
 ├── src/
-│   ├── lib.rs         # Public exports and re-exported gio/glib modules
-│   ├── spec.rs        # TableMode, SelectionMode, ColumnSpec, TableConfig
-│   ├── model.rs       # Flat vs Tree model, sorter, and selection pipeline
-│   ├── pin.rs         # Index-0 lock used in Tree mode (order, removal, visibility)
-│   ├── picker.rs      # Column chooser popover (locks column 0 only in Tree mode)
-│   └── widget.rs      # TreeTable<T> controller and pure layout normalization
-├── tests/
-│   └── gtk_widget.rs  # Headless main-thread GTK integration tests (xvfb-run)
-└── examples/
-    └── demo.rs        # Interactive window switching between Flat and Tree data
-```
-
-## How the Pieces Fit Together
-
-### 1. GObject Row Items & `ColumnSpec<T>`
-
-To let GTK's built-in `gtk::StringSorter` and `gtk::NumericSorter` sort columns automatically, each row item subclasses `glib::Object` (using `mod imp` + `glib::wrapper!`) and stores mutable fields in `RefCell` / `Cell` because GTK runs UI work on a single main thread.
-
-When defining columns inside `vec![...]`, annotate the second closure parameter explicitly (`|w, item: &MyItem| { ... }`) so `rustc` knows the concrete type `T` before checking method calls on `item`.
-
-### 2. Model, Sorter, and Selection Pipeline (`src/model.rs`)
-
-Columns and their sorters are appended to `gtk::ColumnView` *before* attaching the model so `view.sorter()` (a `gtk::ColumnViewSorter`) already knows every column's sorter:
-
-- **Flat mode**: `gio::ListStore` -> `gtk::SortListModel` (`view.sorter()`) -> `gtk::SelectionModel`
-- **Tree mode**: `gio::ListStore` -> `gtk::TreeListModel` (`passthrough = false`) -> `gtk::SortListModel` (`gtk::TreeListRowSorter` wrapping `view.sorter()`) -> `gtk::SelectionModel`
-
-The final `gtk::SelectionModel` wraps either `gtk::SingleSelection` (`SelectionMode::Single`, the default in `TreeTable::new`) or `gtk::MultiSelection` (`SelectionMode::Multi`, passed via `TreeTable::with_selection`).
-
-- Listen to `table.selection().connect_selection_changed(...)` to react to selection updates in both modes.
-- Read selected rows with `table.selected_items()` (`Vec<T>` in ascending row order, extracted via `gtk::BitsetIter::init_first` and `gio::ListModel::object`) or `table.selected_item()` (`Option<T>` for the first selected row). Both unwrap `gtk::TreeListRow` automatically in `Tree` mode.
-
-### 3. Pinned Column `0` Invariant in `Tree` Mode (`src/pin.rs`)
-
-`gtk::ColumnView` only has a view-wide `reorderable` boolean, not a per-column lock property. In `Tree` mode, `PinnedColumn` keeps column `0` fixed in three ways (while `Flat` mode skips installing `PinnedColumn` altogether):
-
-- **Position and removal guard**: Listens to `items-changed` on `view.columns()`. If slot `0` is no longer the pinned column, it schedules `view.insert_column(0, &pinned_col)` on the main loop via `glib::idle_add_local_once` so GTK finishes drag-and-drop teardown first. An `Rc<Cell<bool>>` flag prevents recursive re-entry when `insert_column` emits `items-changed`, and weak references (`downgrade()`) avoid reference cycles.
-- **Visibility lock**: Listens to `notify::visible` on column `0` and resets visibility back to `true` if anything calls `set_visible(false)`.
-- **API clamping**: Public layout methods (`set_column_visible`, `move_column`, `apply_config`) ignore hide requests for column `0` and clamp target indices for secondary columns to `>= 1` only when `PinnedColumn` is active (`Tree` mode).
-
-### 4. Configuration Snapshot & Restore (`src/widget.rs`)
-
-- `snapshot_config(&self) -> TableConfig` reads the current visual column order, hidden columns, and active sort column/direction from `gtk::ColumnViewSorter::primary_sort_column()` and `primary_sort_order()`.
-- `apply_config(&self, cfg: &TableConfig)` passes `cfg` through the pure `normalize_layout(pinned_id: Option<&str>, ...)` function first. In `Tree` mode (`Some(id)`), column `0` is always placed first and visible even if tampered with; in `Flat` mode (`None`), column `0` can be freely reordered and hidden.
-
-## Running, Testing, and Reading the Docs
-
-Run the interactive demo with `G_DEBUG=fatal-criticals` so any GTK cast warning or signal mistake fails immediately:
-
-```bash
-G_DEBUG=fatal-criticals cargo run --example demo
-```
-
-Run pure-Rust unit tests (layout normalization, no display server needed):
-
-```bash
-cargo test --lib
-```
-
-Run headless GTK integration tests on the main thread under a virtual display (`harness = false` is required because GTK 4 cannot initialize across parallel test threads):
-
-```bash
-G_DEBUG=fatal-criticals xvfb-run -a cargo test --test gtk_widget
-```
-
-Check optional `serde` feature compilation and browse the inline learning rustdoc comments:
-
-```bash
-cargo check --all-targets --features serde
-cargo doc --no-deps --examples --open
-```
+│   ├── lib.rs         # Public exports and architecture overview
+│   ├── spec.rs        # TableMode, SelectionMode, ColumnSpec, TableStyle, TableMemento
+│   ├── model.rs       # Flat vs Tree model/sorter/selection pipeline
+│   ├── pin.rs         # Index-0 lock in Tree mode (order, removal, visibility)
+│   ├── picker.rs      # Column chooser popover
+│   └── widget.rs      # TreeTable<T, Id, R> controller and layout normalization
+├── examples/
+│   └── demo.rs        # Interactive Flat/Tree demo with mementos, tooltips, and style controls
+└── tests/
+    └── gtk_widget.rs  # Headless GTK 4 integration tests (run under xvfb-run)
