@@ -11,3 +11,5 @@ serde = { version = "1", features = ["derive"] }
 [[test]]
 name = "gtk_widget"
 harness = false
+
+[lints]
