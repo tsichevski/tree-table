@@ -233,6 +233,32 @@ fn set_status_text(status: &gtk::Label, text: &str) {
     status.set_tooltip_text(Some(text));
 }
 
+/// Initial column widths in pixels, shared by `demo_columns` and
+/// `default_memento` so the Reset button restores exactly the layout the
+/// table is built with. Visible columns sum to ~960 px, close to the
+/// window's `default_width` (980 px), so the table fills the pane on
+/// first show; the hidden `notes` column keeps its width for when it
+/// is shown again.
+const INITIAL_WIDTHS: &[(&str, i32)] = &[
+    ("name", 180),
+    ("kind", 100),
+    ("size", 80),
+    ("modified", 150),
+    ("notes", 180),
+    ("author", 120),
+    ("priority", 100),
+    ("status", 100),
+    ("last_accessed", 130),
+];
+
+fn initial_width(id: &str) -> i32 {
+    INITIAL_WIDTHS
+        .iter()
+        .find(|(name, _)| *name == id)
+        .map(|(_, width)| *width)
+        .unwrap_or(-1)
+}
+
 fn demo_columns(status: &gtk::Label) -> Vec<ColumnSpec<DemoItem>> {
     let status_for_author = status.clone();
     vec![
@@ -249,6 +275,7 @@ fn demo_columns(status: &gtk::Label) -> Vec<ColumnSpec<DemoItem>> {
                 format!("{} (id={}, kind={})", item.name(), item.id(), item.kind())
             })),
         )
+        .initial_width(initial_width("name"))
         .sorter(string_sorter("name")),
         ColumnSpec::new(
             "kind",
@@ -261,6 +288,7 @@ fn demo_columns(status: &gtk::Label) -> Vec<ColumnSpec<DemoItem>> {
             },
             None,
         )
+        .initial_width(initial_width("kind"))
         .sorter(string_sorter("kind")),
         ColumnSpec::new(
             "size",
@@ -273,6 +301,7 @@ fn demo_columns(status: &gtk::Label) -> Vec<ColumnSpec<DemoItem>> {
             },
             None,
         )
+        .initial_width(initial_width("size"))
         .sorter(numeric_sorter("size")),
         ColumnSpec::new(
             "modified",
@@ -285,6 +314,7 @@ fn demo_columns(status: &gtk::Label) -> Vec<ColumnSpec<DemoItem>> {
             },
             None,
         )
+        .initial_width(initial_width("modified"))
         .sorter(numeric_sorter("modified")),
         ColumnSpec::new(
             "notes",
@@ -298,6 +328,7 @@ fn demo_columns(status: &gtk::Label) -> Vec<ColumnSpec<DemoItem>> {
             Some(Box::new(|item: &DemoItem| item.notes())),
         )
         .default_visible(false)
+        .initial_width(initial_width("notes"))
         .sorter(string_sorter("notes")),
         ColumnSpec::link(
             "author",
@@ -320,6 +351,7 @@ fn demo_columns(status: &gtk::Label) -> Vec<ColumnSpec<DemoItem>> {
                 format!("Open author profile: {}", item.author())
             })),
         )
+        .initial_width(initial_width("author"))
         .sorter(string_sorter("author")),
         ColumnSpec::new(
             "priority",
@@ -332,6 +364,7 @@ fn demo_columns(status: &gtk::Label) -> Vec<ColumnSpec<DemoItem>> {
             },
             None,
         )
+        .initial_width(initial_width("priority"))
         .sorter(string_sorter("priority")),
         ColumnSpec::new(
             "status",
@@ -344,6 +377,7 @@ fn demo_columns(status: &gtk::Label) -> Vec<ColumnSpec<DemoItem>> {
             },
             None,
         )
+        .initial_width(initial_width("status"))
         .sorter(string_sorter("status")),
         ColumnSpec::new(
             "last_accessed",
@@ -356,6 +390,8 @@ fn demo_columns(status: &gtk::Label) -> Vec<ColumnSpec<DemoItem>> {
             },
             None,
         )
+        .initial_width(initial_width("last_accessed"))
+        .expand(true)
         .sorter(numeric_sorter("last-accessed")),
     ]
 }
@@ -552,7 +588,10 @@ fn default_memento() -> TableMemento<String, u64> {
             "last_accessed".to_owned(),
         ],
         hidden_columns: vec!["notes".to_owned()],
-        column_widths: Vec::new(),
+        column_widths: INITIAL_WIDTHS
+            .iter()
+            .map(|(id, width)| ((*id).to_owned(), *width))
+            .collect(),
         sort_column: None,
         sort_ascending: true,
         expanded_rows: Vec::new(),

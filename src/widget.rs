@@ -172,6 +172,9 @@ struct RegisteredColumn<Id: ColumnId> {
     /// [`ColumnSpec::expand`] as configured by the caller. Restored by
     /// [`TreeTable::set_table_width`] when switching to [`TableWidth::Fixed`].
     default_expand: bool,
+    /// [`ColumnSpec::initial_width`] as configured by the caller. Applied as
+    /// the column's `fixed_width` at construction time.
+    initial_width: i32,
 }
 
 struct TreeTableInner<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> {
@@ -255,31 +258,43 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> TreeTable<T, Id
     /// `ColumnView`'s natural width and the viewport stretches across the pane.
     ///
     /// * [`TableWidth::Expand`]: `hexpand = true`, `halign = Fill`,
-    ///   `width_request = -1`, and `expand = true` on every column without an
-    ///   explicit user-resized `fixed_width`, so the table fills the pane.
+    ///   `width_request = -1`, and each column's configured
+    ///   [`ColumnSpec::expand`](crate::ColumnSpec::expand) flag is restored
+    ///   (falling back to the last column if none is configured), so the
+    ///   table fills the pane through a single absorbing column.
     /// * [`TableWidth::Fixed`]: `hexpand = false`, `halign = Start`,
     ///   `width_request = px`, and each column's configured
-    ///   [`ColumnSpec::expand`](crate::ColumnSpec::expand) flag is restored.
+    ///   [`ColumnSpec::expand`](crate::ColumnSpec::expand) flag is restored
+    ///   (same last-column fallback).
+    ///
+    /// Initial [`ColumnSpec::initial_width`] values are baselines, not
+    /// locks: the absorbing column grows/shrinks on top of its baseline,
+    /// while every other column keeps its width when a border is dragged.
     pub fn set_table_width(&self, width: TableWidth) {
+        // Sole-expander rule: honour the caller's `expand` flags, but if
+        // none is set, expand the last column so leftover space has
+        // exactly one destination instead of being split proportionally.
+        let any_default_expand = self.inner.registered.iter().any(|e| e.default_expand);
+        let last_index = self.inner.registered.len().saturating_sub(1);
+        for (idx, entry) in self.inner.registered.iter().enumerate() {
+            let should_expand = if any_default_expand {
+                entry.default_expand
+            } else {
+                idx == last_index
+            };
+            entry.column.set_expand(should_expand);
+        }
         match width {
             TableWidth::Expand => {
                 self.inner.view.set_hexpand(true);
                 self.inner.view.set_halign(gtk::Align::Fill);
                 self.inner.view.set_width_request(-1);
-                for entry in &self.inner.registered {
-                    if entry.column.fixed_width() <= 0 {
-                        entry.column.set_expand(true);
-                    }
-                }
             }
             TableWidth::Fixed(px) => {
                 let px = px.max(1);
                 self.inner.view.set_hexpand(false);
                 self.inner.view.set_halign(gtk::Align::Start);
                 self.inner.view.set_width_request(px);
-                for entry in &self.inner.registered {
-                    entry.column.set_expand(entry.default_expand);
-                }
             }
         }
         *self.inner.table_width.borrow_mut() = width;
@@ -339,6 +354,10 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> TreeTable<T, Id
                 .expand(spec.expand)
                 .visible(initial_visible);
 
+            if spec.initial_width > 0 {
+                builder = builder.fixed_width(spec.initial_width);
+            }
+
             if let Some(ref sorter) = spec.sorter {
                 builder = builder.sorter(sorter);
             }
@@ -356,6 +375,7 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> TreeTable<T, Id
                 title: spec.title,
                 column,
                 default_expand: spec.expand,
+                initial_width: spec.initial_width,
             });
         }
 
@@ -723,13 +743,17 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> TreeTable<T, Id
                 self.inner.view.insert_column(pos as u32, &reg.column);
                 let visible = pinned_id == Some(id) || !plan.hidden_columns.contains(id);
                 reg.column.set_visible(visible);
-                let fixed_w = width_map.get(id).copied().unwrap_or(-1);
+                // Fall back to the column's initial width when the
+                // memento carries no explicit width for it.
+                let fixed_w = width_map
+                    .get(id)
+                    .copied()
+                    .unwrap_or(if reg.initial_width > 0 { reg.initial_width } else { -1 });
                 reg.column.set_fixed_width(fixed_w);
-                // An explicitly sized column keeps its width instead of
-                // absorbing leftover space under `TableWidth::Expand`.
-                if fixed_w > 0 {
-                    reg.column.set_expand(false);
-                }
+                // `expand` is re-applied below via `set_table_width` so the
+                // sole-expander rule holds after restore, even for columns
+                // with an explicit `fixed_width` (which acts as a baseline).
+                reg.column.set_expand(false);
             }
         }
 
@@ -755,6 +779,12 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> TreeTable<T, Id
             self.set_expanded_row_ids(&memento.expanded_rows);
             self.select_row_ids(&memento.selected_rows);
         }
+
+        // Re-apply the active width policy so the sole-expander rule
+        // (and the view's hexpand/halign/width_request) holds after
+        // restore, regardless of the widths just restored above.
+        let current = *self.inner.table_width.borrow();
+        self.set_table_width(current);
 
         // Defer scroll offset restoration one idle tick so GTK's ListView finishes
         // measuring the newly sorted/expanded rows and updating adjustment bounds.

@@ -591,13 +591,14 @@ fn test_table_width_expand_and_fixed() {
         vec![make_col("name", "Name", false), make_col("extra", "Extra", true)],
     );
 
-    // Fresh tables start in Expand: auto-sized columns expand, view fills pane.
+    // Fresh tables start in Expand: only the spec-flagged column expands,
+    // the view fills the pane, and no column is force-expanded.
     assert_eq!(table.table_width(), TableWidth::Expand);
     assert!(table.widget().hexpands());
     assert_eq!(table.widget().halign(), gtk::Align::Fill);
     let cols = table.columns();
-    assert!(cols[0].column.expands());
-    assert!(cols[1].column.expands());
+    assert!(!cols[0].column.expands(), "spec expand (false) is honoured");
+    assert!(cols[1].column.expands(), "spec expand (true) is honoured");
 
     // A user-resized (fixed_width) column must not be force-expanded.
     cols[0].column.set_fixed_width(185);
@@ -614,6 +615,45 @@ fn test_table_width_expand_and_fixed() {
     let cols = table.columns();
     assert!(!cols[0].column.expands(), "fixed_width column stays non-expanding");
     assert!(cols[1].column.expands());
+}
+
+fn test_initial_widths_and_memento_roundtrip() {
+    let root = gio::ListStore::new::<TestNode>();
+    root.append(&TestNode::new("alpha", None));
+    let table = TreeTable::with_selection(
+        root,
+        TableMode::Flat,
+        SelectionMode::Single,
+        vec![
+            make_col("name", "Name", false).initial_width(180),
+            make_col("extra", "Extra", true).initial_width(120),
+        ],
+    );
+
+    // Initial widths are applied as fixed_width baselines at construction.
+    let cols = table.columns();
+    assert_eq!(cols[0].column.fixed_width(), 180);
+    assert_eq!(cols[1].column.fixed_width(), 120);
+    // Sole-expander rule: only the spec-flagged column expands.
+    assert!(!cols[0].column.expands());
+    assert!(cols[1].column.expands());
+
+    // Snapshot -> apply on a fresh table round-trips widths and expander.
+    let memento = table.snapshot_memento();
+    let root2 = gio::ListStore::new::<TestNode>();
+    root2.append(&TestNode::new("beta", None));
+    let table2 = TreeTable::with_selection(
+        root2,
+        TableMode::Flat,
+        SelectionMode::Single,
+        vec![make_col("name", "Name", false), make_col("extra", "Extra", true)],
+    );
+    table2.apply_memento(&memento);
+    let cols = table2.columns();
+    assert_eq!(cols[0].column.fixed_width(), 180);
+    assert_eq!(cols[1].column.fixed_width(), 120);
+    assert!(!cols[0].column.expands());
+    assert!(cols[1].column.expands(), "sole expander survives restore");
 }
 
 fn test_row_activation_and_link_column() {
@@ -695,6 +735,7 @@ fn main() {
     test_row_id_selection_and_memento_roundtrip();
     test_row_activation_and_link_column();
     test_table_width_expand_and_fixed();
+    test_initial_widths_and_memento_roundtrip();
     test_expand_no_horizontal_overflow_with_capped_labels();
     test_link_cell_caps_max_width_chars();
     println!("gtk_widget integration tests passed");

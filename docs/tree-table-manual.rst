@@ -166,9 +166,11 @@ Each ``ColumnSpec::new`` call takes:
 
 .. note::
 
-   Avoid setting ``.expand(true)`` on a single column if you want users to
-   resize that column interactively: GTK distributes all remaining horizontal
-   slack across expanding columns on every allocation pass.
+   Give every column an ``.initial_width(px)`` baseline and mark exactly one
+   column ``.expand(true)`` (the last column, by convention) if you want
+   predictable interactive resizing: dragging a header border then changes
+   only the column to the left of the border, while the expanding column
+   absorbs the difference. See *Interactive Column Resizing* below.
 
 Constructing ``TreeTable``
 --------------------------
@@ -257,7 +259,9 @@ and captures the complete user view state:
 
 ``apply_memento`` reconciles unknown or missing column IDs safely via
 ``normalize_layout``, enforces column-``0`` pinning in ``Tree`` mode, restores
-``fixed-width`` on resized columns (resetting unresized columns to ``-1``),
+``fixed-width`` from ``column_widths`` (falling back to each column's
+``initial_width`` when the memento carries no width for it), re-applies the
+active ``TableWidth`` policy so the sole-expander rule holds after restore,
 expands saved branches top-down before selecting ``selected_rows``, and defers
 ``hadjustment`` / ``vadjustment`` restoration by one main-loop idle tick so
 ``gtk::ListView`` finishes measuring rows before clamping scroll bounds.
@@ -272,12 +276,14 @@ match, otherwise the viewport keeps the ``ColumnView``'s natural width and
 stretches across the pane.
 
 - ``TableWidth::Expand`` (default): ``hexpand = true``, ``halign = Fill``,
-  ``width_request = -1`` on the view, and ``expand = true`` on every column
-  without an explicit user-resized ``fixed_width``. Columns share the pane
-  width and shrink (ellipsizing cell text) instead of overflowing.
+  ``width_request = -1`` on the view, and the sole-expander rule is applied
+  to the columns (see *Interactive Column Resizing* below). The table fills
+  the pane through that one absorbing column; the other columns keep their
+  widths and shrink (ellipsizing cell text) instead of overflowing.
 - ``TableWidth::Fixed(px)``: ``hexpand = false``, ``halign = Start``,
-  ``width_request = px`` on the view, and each column's configured
-  ``ColumnSpec::expand`` flag is restored.
+  ``width_request = px`` on the view, and the same sole-expander rule is
+  applied, so the view scrolls horizontally inside its fixed box instead
+  of stretching the pane.
 
 Cell ``gtk::Label`` minimums matter: ``width_chars`` floors a column's
 width, so keep it small (``4..=8``; ``ColumnSpec::link`` clamps to this
@@ -314,6 +320,55 @@ shrink to fit the pane (overflowing text ellipsizes instead).
            }
        }
    }
+
+Interactive Column Resizing
+---------------------------
+
+Interactive resizing is provided by GTK: dragging a column header's right
+border sets that column's ``fixed_width``. What happens to the *other*
+columns depends entirely on how the columns were configured, so
+``tree-table`` uses a single predictable model:
+
+1. **Every column gets an ``initial_width`` baseline.** ``ColumnSpec::initial_width(px)``
+   applies ``fixed_width = px`` at construction. A baseline is not a lock:
+   it is the width the column returns to when no saved memento overrides it,
+   and the starting point from which drags move it.
+2. **Exactly one column expands.** ``set_table_width`` honours the
+   ``ColumnSpec::expand`` flags, but if none is set it expands the last
+   registered column. Leftover horizontal space therefore has exactly one
+   destination instead of being split proportionally across every column.
+3. **Dragging a border moves only the left column.** The column to the left
+   of the border takes the new ``fixed_width``; columns to the right keep
+   their widths and simply shift. The expanding column absorbs the delta:
+   dragging a border left widens it, dragging right narrows it. When the
+   expanding column reaches its minimum width, the viewport scrolls
+   horizontally instead of squeezing further.
+
+.. code-block:: rust
+
+   // Baselines for every column; only the last column expands.
+   ColumnSpec::new("name", "Name", make_cell, bind_cell)
+       .initial_width(180),
+   ColumnSpec::new("kind", "Type", make_cell, bind_cell)
+       .initial_width(100),
+   // ...
+   ColumnSpec::new("last_accessed", "Last Accessed", make_cell, bind_cell)
+       .initial_width(130)
+       .expand(true),
+
+Without ``initial_width`` values, columns with no ``fixed_width`` are
+auto-sized from content and GTK distributes slack across all expanding
+columns on every allocation pass, so a drag appears to resize several
+columns at once. Setting a baseline on every column is what makes a drag
+meaningful, and it is also what makes memento restore work: ``snapshot_memento``
+records every column's current ``fixed_width``, and ``apply_memento``
+restores those widths (falling back to ``initial_width``) and re-applies the
+sole-expander rule, so the layout after restore behaves exactly like the
+layout before it was saved.
+
+The demo follows this model: its ``INITIAL_WIDTHS`` table gives all nine
+columns baselines summing to ~960 px against the 980 px window, so the
+table fills the pane on first show, and only ``last_accessed`` expands.
 
 Per-Instance Styling with ``TableStyle``
 ----------------------------------------

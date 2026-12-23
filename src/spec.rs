@@ -177,6 +177,9 @@ pub struct ColumnSpec<T: glib::object::IsA<glib::Object>, Id: ColumnId = String>
     pub resizable: bool,
     /// Whether leftover horizontal space is distributed into this column.
     pub expand: bool,
+    /// Initial pixel width applied as `fixed_width` at construction.
+    /// `-1` (the default) means unset: the column auto-sizes from content.
+    pub initial_width: i32,
     /// Tooltip callback: given a reference to the row item, it returns the
     /// full text to display in a tooltip when the user hovers the cell.
     /// Set to `None` for no tooltip.
@@ -204,6 +207,7 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId> ColumnSpec<T, Id> {
             default_visible: true,
             resizable: true,
             expand: false,
+            initial_width: -1,
             sorter: None,
             make_cell: Box::new(make_cell),
             bind_cell: Box::new(bind_cell),
@@ -271,6 +275,15 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId> ColumnSpec<T, Id> {
     /// Sets whether leftover horizontal space is distributed into this column.
     pub fn expand(mut self, expand: bool) -> Self {
         self.expand = expand;
+        self
+    }
+
+    /// Sets the column's initial width in pixels, applied as `fixed_width`
+    /// when the table is built. Values `<= 0` leave the column auto-sized.
+    /// An initial width is a *baseline*: a column with `expand` set still
+    /// absorbs leftover space on top of it.
+    pub fn initial_width(mut self, px: i32) -> Self {
+        self.initial_width = px;
         self
     }
 
