@@ -110,6 +110,21 @@ fn drain_idle() {
     while ctx.iteration(false) {}
 }
 
+/// Iterate the main context until `pred` holds or `timeout` elapses.
+/// Needed for the `timeout_add_local_once` scroll-restore polling, which
+/// `drain_idle` (non-blocking iterations only) cannot drive.
+fn wait_until<F: FnMut() -> bool>(mut pred: F, timeout: std::time::Duration) -> bool {
+    let ctx = glib::MainContext::default();
+    let deadline = std::time::Instant::now() + timeout;
+    while std::time::Instant::now() < deadline {
+        if pred() {
+            return true;
+        }
+        ctx.iteration(true);
+    }
+    pred()
+}
+
 fn model_item(model: &impl IsA<gio::ListModel>, pos: u32) -> Option<glib::Object> {
     gio::prelude::ListModelExt::item(model.as_ref(), pos)
 }
@@ -373,6 +388,11 @@ fn test_row_id_selection_and_memento_roundtrip() {
 
     let root_b_children = gio::ListStore::new::<TestNode>();
     root_b_children.append(&TestNode::with_id(20, "leaf_b1", None));
+    root_b_children.append(&TestNode::with_id(21, "leaf_b2", None));
+    root_b_children.append(&TestNode::with_id(22, "leaf_b3", None));
+    root_b_children.append(&TestNode::with_id(23, "leaf_b4", None));
+    root_b_children.append(&TestNode::with_id(24, "leaf_b5", None));
+    root_b_children.append(&TestNode::with_id(25, "leaf_b6", None));
 
     let root = gio::ListStore::new::<TestNode>();
     root.append(&TestNode::with_id(1, "root_a", Some(root_a_children)));
@@ -430,7 +450,60 @@ fn test_row_id_selection_and_memento_roundtrip() {
     assert_eq!(restored.columns()[0].column.fixed_width(), -1);
 
     restored.apply_memento(&memento);
-    drain_idle();
+
+    // Present the restored view in a small window so GTK allocates it and
+    // reports a real `page_size` (and the content overflows, so the saved
+    // offsets are reachable); the scroll restore polls until then.
+    let scroller = gtk::ScrolledWindow::builder()
+        .min_content_width(120)
+        .max_content_width(120)
+        .min_content_height(120)
+        .max_content_height(120)
+        .child(restored.widget())
+        .build();
+    scroller.set_propagate_natural_width(false);
+    scroller.set_propagate_natural_height(false);
+    let holder = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .build();
+    holder.append(&scroller);
+    let win = gtk::Window::builder()
+        .default_width(120)
+        .default_height(120)
+        .resizable(false)
+        .child(&holder)
+        .build();
+    win.present();
+    // The restored column 0 is fixed at 185px, wider than the 120px window,
+    // so `upper - page_size` exceeds the saved 12.0 and the restore is
+    // reachable. Wait for that overflow before polling the value.
+    wait_until(
+        || {
+            restored.widget().hadjustment().is_some_and(|adj| {
+                adj.page_size() > 0.0 && adj.upper() - adj.page_size() > 12.0
+            })
+        },
+        std::time::Duration::from_secs(3),
+    );
+    let restored_h = wait_until(
+        || {
+            restored
+                .widget()
+                .hadjustment()
+                .is_some_and(|adj| adj.value() == 12.0)
+        },
+        std::time::Duration::from_secs(3),
+    );
+    let restored_v = wait_until(
+        || {
+            restored
+                .widget()
+                .vadjustment()
+                .is_some_and(|adj| adj.value() == 24.0)
+        },
+        std::time::Duration::from_secs(3),
+    );
+    win.close();
 
     let entries = restored.columns();
     assert_eq!(entries[0].id, "name");
@@ -443,12 +516,51 @@ fn test_row_id_selection_and_memento_roundtrip() {
     assert_eq!(restored.expanded_row_ids(), vec![1, 10]);
     assert_eq!(restored.selected_row_ids(), vec![100, 2]);
 
-    if let Some(hadj) = restored.widget().hadjustment() {
-        assert_eq!(hadj.value(), 0.0);
-    }
-    if let Some(vadj) = restored.widget().vadjustment() {
-        assert_eq!(vadj.value(), 0.0);
-    }
+    assert!(restored_h, "hadjustment should restore to 12.0");
+    assert!(restored_v, "vadjustment should restore to 24.0");
+}
+
+fn test_scroll_restore_clamps_to_allocated_page() {
+    // Regression: restoring a large `hadjustment` before allocation used to
+    // set the value to the full content width (1575.0) because `page_size`
+    // was still 0. After allocation in a narrow window the value must be
+    // clamped to `upper - page_size`.
+    let root = gio::ListStore::new::<TestNode>();
+    root.append(&TestNode::new("alpha", None));
+    let table = TreeTable::with_selection(
+        root,
+        TableMode::Flat,
+        SelectionMode::Single,
+        vec![
+            make_col("name", "Name", false).initial_width(900),
+            make_col("extra", "Extra", true).initial_width(675),
+        ],
+    );
+    let mut memento = table.snapshot_memento();
+    memento.hadjustment = 1575.0;
+    memento.vadjustment = 0.0;
+
+    table.apply_memento(&memento);
+
+    let win = gtk::Window::builder()
+        .default_width(200)
+        .default_height(200)
+        .child(table.widget())
+        .build();
+    win.present();
+    let clamped = wait_until(
+        || {
+            table.widget().hadjustment().is_some_and(|adj| {
+                adj.page_size() > 0.0 && adj.value() <= (adj.upper() - adj.page_size()) + 0.5
+            })
+        },
+        std::time::Duration::from_secs(3),
+    );
+    win.close();
+    assert!(clamped, "hadjustment should clamp to upper - page_size");
+    let hadj = table.widget().hadjustment().expect("hadjustment");
+    assert!(hadj.value() < 1575.0, "value must not stay at raw target");
+    assert!(hadj.value() <= (hadj.upper() - hadj.page_size()) + 0.5);
 }
 
 fn test_expand_no_horizontal_overflow_with_capped_labels() {
@@ -733,6 +845,7 @@ fn main() {
     test_flat_column_zero_unlocked_and_multi_selection();
     test_live_store_mutations_and_empty_branches();
     test_row_id_selection_and_memento_roundtrip();
+    test_scroll_restore_clamps_to_allocated_page();
     test_row_activation_and_link_column();
     test_table_width_expand_and_fixed();
     test_initial_widths_and_memento_roundtrip();

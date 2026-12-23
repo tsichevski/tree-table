@@ -262,9 +262,13 @@ and captures the complete user view state:
 ``fixed-width`` from ``column_widths`` (falling back to each column's
 ``initial_width`` when the memento carries no width for it), re-applies the
 active ``TableWidth`` policy so the sole-expander rule holds after restore,
-expands saved branches top-down before selecting ``selected_rows``, and defers
-``hadjustment`` / ``vadjustment`` restoration by one main-loop idle tick so
-``gtk::ListView`` finishes measuring rows before clamping scroll bounds.
+expands saved branches top-down before selecting ``selected_rows``, and
+restores ``hadjustment`` / ``vadjustment`` only once GTK has allocated the
+view and each adjustment reports a real ``page_size``. Scroll restoration
+polls with a short ``timeout_add_local_once`` until each axis is ready
+(bounded retries, so a never-realized view does not poll forever), because
+a single idle tick fires before allocation, when ``page_size`` is still 0
+and the clamp would degenerate to the full content width.
 
 Table Width: ``TableWidth`` and ``set_table_width``
 ----------------------------------------------------

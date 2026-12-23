@@ -786,24 +786,76 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> TreeTable<T, Id
         let current = *self.inner.table_width.borrow();
         self.set_table_width(current);
 
-        // Defer scroll offset restoration one idle tick so GTK's ListView finishes
-        // measuring the newly sorted/expanded rows and updating adjustment bounds.
-        let view_weak = self.inner.view.downgrade();
-        let target_h = memento.hadjustment;
-        let target_v = memento.vadjustment;
-        glib::idle_add_local_once(move || {
+        // Restore scroll offsets only once GTK has allocated the view and
+        // reported a real `page_size` for each adjustment. A single idle tick
+        // fires before realize/allocation, when `page_size` is still 0 and
+        // the clamp degenerates to the full content width (e.g. 1575.0). Poll
+        // with a short timeout until each axis is ready, bounded so a
+        // never-realized view does not poll forever.
+        fn restore_scroll(
+            view_weak: &glib::WeakRef<gtk::ColumnView>,
+            target_h: f64,
+            target_v: f64,
+            pending_h: bool,
+            pending_v: bool,
+            remaining: u32,
+        ) {
             let Some(view) = view_weak.upgrade() else {
                 return;
             };
-            if let Some(hadj) = view.hadjustment() {
+            let mut pending_h = pending_h;
+            let mut pending_v = pending_v;
+            if pending_h
+                && let Some(hadj) = view.hadjustment()
+                && hadj.page_size() > 0.0
+            {
                 let max_h = (hadj.upper() - hadj.page_size()).max(hadj.lower());
                 hadj.set_value(target_h.clamp(hadj.lower(), max_h));
+                pending_h = false;
             }
-            if let Some(vadj) = view.vadjustment() {
+            if pending_v
+                && let Some(vadj) = view.vadjustment()
+                && vadj.page_size() > 0.0
+            {
                 let max_v = (vadj.upper() - vadj.page_size()).max(vadj.lower());
                 vadj.set_value(target_v.clamp(vadj.lower(), max_v));
+                pending_v = false;
             }
-        });
+            if !pending_h && !pending_v {
+                return;
+            }
+            if remaining == 0 {
+                // Best-effort: apply whatever adjustments exist now.
+                if pending_h && let Some(hadj) = view.hadjustment() {
+                    let max_h = (hadj.upper() - hadj.page_size()).max(hadj.lower());
+                    hadj.set_value(target_h.clamp(hadj.lower(), max_h));
+                }
+                if pending_v && let Some(vadj) = view.vadjustment() {
+                    let max_v = (vadj.upper() - vadj.page_size()).max(vadj.lower());
+                    vadj.set_value(target_v.clamp(vadj.lower(), max_v));
+                }
+                return;
+            }
+            let view_weak = view_weak.clone();
+            glib::timeout_add_local_once(std::time::Duration::from_millis(50), move || {
+                restore_scroll(
+                    &view_weak,
+                    target_h,
+                    target_v,
+                    pending_h,
+                    pending_v,
+                    remaining - 1,
+                );
+            });
+        }
+        restore_scroll(
+            &self.inner.view.downgrade(),
+            memento.hadjustment,
+            memento.vadjustment,
+            true,
+            true,
+            40,
+        );
     }
 
     /// Backward-compatible alias for [`Self::snapshot_memento`].
