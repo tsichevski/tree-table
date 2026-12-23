@@ -9,14 +9,15 @@
 
 use gtk::prelude::*;
 
-use crate::spec::ColumnId;
+use crate::spec::{ColumnId, RowId};
 use crate::widget::TreeTable;
 
 /// Builds a `gtk::Popover` allowing users to show, hide, and reorder columns.
-pub fn build_column_picker<T, Id>(table: &TreeTable<T, Id>) -> gtk::Popover
+pub fn build_column_picker<T, Id, R>(table: &TreeTable<T, Id, R>) -> gtk::Popover
 where
     T: gtk::glib::object::IsA<gtk::glib::Object>,
     Id: ColumnId,
+    R: RowId,
 {
     let list_box = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
@@ -37,10 +38,11 @@ where
     popover
 }
 
-fn populate_picker_rows<T, Id>(container: &gtk::Box, table: &TreeTable<T, Id>)
+fn populate_picker_rows<T, Id, R>(container: &gtk::Box, table: &TreeTable<T, Id, R>)
 where
     T: gtk::glib::object::IsA<gtk::glib::Object>,
     Id: ColumnId,
+    R: RowId,
 {
     while let Some(child) = container.first_child() {
         container.remove(&child);

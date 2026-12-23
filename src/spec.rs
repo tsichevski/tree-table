@@ -33,6 +33,14 @@ pub trait ColumnId: Clone + Eq + Hash + Debug + Display + 'static {}
 
 impl<T: Clone + Eq + Hash + Debug + Display + 'static> ColumnId for T {}
 
+/// Trait implemented automatically for valid domain row identifier types.
+///
+/// Any `Clone + Eq + Hash + Debug + 'static` type—such as `u64`, `u32`, `i64`,
+/// `String`, or a newtype wrapper—can be used with [`crate::TreeTable::with_row_id`].
+pub trait RowId: Clone + Eq + Hash + Debug + 'static {}
+
+impl<T: Clone + Eq + Hash + Debug + 'static> RowId for T {}
+
 /// Closure returning the child list model for a branch node in `TableMode::Tree`.
 ///
 /// Return `Some(child_model)` for branch nodes and `None` for leaf nodes.
@@ -47,6 +55,9 @@ pub type MakeCellFn = Box<dyn Fn() -> gtk::Widget + 'static>;
 /// second parameter (`|widget, item: &MyItem| { ... }`) so `rustc` knows `T`
 /// before type-checking method calls inside the closure body.
 pub type BindCellFn<T> = Box<dyn Fn(&gtk::Widget, &T) + 'static>;
+
+/// Closure extracting a domain row identifier `R` from a row item `&T`.
+pub type RowIdFn<T, R> = Box<dyn Fn(&T) -> R + 'static>;
 
 /// Selects whether rows are displayed flat or as an expandable hierarchy.
 pub enum TableMode<T: glib::object::IsA<glib::Object>> {

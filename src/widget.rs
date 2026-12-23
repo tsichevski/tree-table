@@ -1,9 +1,9 @@
-//! High-level [`TreeTable<T, Id>`] controller wrapping `gtk::ColumnView`.
+//! High-level [`TreeTable<T, Id, R>`] controller wrapping `gtk::ColumnView`.
 //!
 //! # Key Design Details
 //!
 //! - **`PhantomData<fn() -> T>`**: Using a function-pointer marker tells the
-//!   compiler `TreeTable<T, Id>` relates to `T` without requiring `T: Clone`.
+//!   compiler `TreeTable<T, Id, R>` relates to `T` without requiring `T: Clone`.
 //! - **Ordering of setup**: All columns and per-column sorters are appended
 //!   before calling [`bind_model`], because `gtk::ColumnView::sorter()` tracks
 //!   the sorters attached to its columns.
@@ -34,7 +34,8 @@ use gtk::{gio, glib, prelude::*};
 use crate::model::{bind_model, extract_item, extract_row};
 use crate::pin::PinnedColumn;
 use crate::spec::{
-    BindCellFn, ColumnId, ColumnSpec, MakeCellFn, SelectionMode, TableConfig, TableMode, TableStyle,
+    BindCellFn, ColumnId, ColumnSpec, MakeCellFn, RowId, RowIdFn, SelectionMode, TableConfig,
+    TableMode, TableStyle,
 };
 
 static NEXT_STYLE_ID: AtomicUsize = AtomicUsize::new(1);
@@ -170,29 +171,30 @@ struct RegisteredColumn<Id: ColumnId> {
     column: gtk::ColumnViewColumn,
 }
 
-struct TreeTableInner<Id: ColumnId> {
+struct TreeTableInner<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> {
     view: gtk::ColumnView,
     selection: gtk::SelectionModel,
     pin: Option<PinnedColumn<Id>>,
     registered: Vec<RegisteredColumn<Id>>,
+    row_id: Option<RowIdFn<T, R>>,
     style_class: String,
     css_provider: gtk::CssProvider,
     style: RefCell<TableStyle>,
 }
 
-impl<Id: ColumnId> Drop for TreeTableInner<Id> {
+impl<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> Drop for TreeTableInner<T, Id, R> {
     fn drop(&mut self) {
         gtk::style_context_remove_provider_for_display(&self.view.display(), &self.css_provider);
     }
 }
 
 /// Unified configurable `Flat` / `Tree` table controller over `gtk::ColumnView`.
-pub struct TreeTable<T: glib::object::IsA<glib::Object>, Id: ColumnId = String> {
-    inner: Rc<TreeTableInner<Id>>,
+pub struct TreeTable<T: glib::object::IsA<glib::Object>, Id: ColumnId = String, R: RowId = ()> {
+    inner: Rc<TreeTableInner<T, Id, R>>,
     _marker: PhantomData<fn() -> T>,
 }
 
-impl<T: glib::object::IsA<glib::Object>, Id: ColumnId> Clone for TreeTable<T, Id> {
+impl<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> Clone for TreeTable<T, Id, R> {
     fn clone(&self) -> Self {
         Self {
             inner: Rc::clone(&self.inner),
@@ -201,13 +203,13 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId> Clone for TreeTable<T, Id
     }
 }
 
-impl<T: glib::object::IsA<glib::Object>, Id: ColumnId> TreeTable<T, Id> {
-    /// Creates a new table with [`SelectionMode::Single`].
+impl<T: glib::object::IsA<glib::Object>, Id: ColumnId> TreeTable<T, Id, ()> {
+    /// Creates a new table with [`SelectionMode::Single`] and no domain row-ID extractor.
     pub fn new(root: gio::ListStore, mode: TableMode<T>, columns: Vec<ColumnSpec<T, Id>>) -> Self {
         Self::with_selection(root, mode, SelectionMode::Single, columns)
     }
 
-    /// Creates a new table with an explicit [`SelectionMode`].
+    /// Creates a new table with an explicit [`SelectionMode`] and no domain row-ID extractor.
     ///
     /// Panics if `columns` is empty.
     pub fn with_selection(
@@ -215,6 +217,33 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId> TreeTable<T, Id> {
         mode: TableMode<T>,
         selection_mode: SelectionMode,
         columns: Vec<ColumnSpec<T, Id>>,
+    ) -> Self {
+        Self::build_internal(root, mode, selection_mode, columns, None)
+    }
+}
+
+impl<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> TreeTable<T, Id, R> {
+    /// Creates a new table with a domain row-ID extractor callback so rows can
+    /// be queried and selected via [`Self::selected_row_ids`], [`Self::select_row_id`],
+    /// and [`Self::select_row_ids`].
+    ///
+    /// Panics if `columns` is empty.
+    pub fn with_row_id(
+        root: gio::ListStore,
+        mode: TableMode<T>,
+        selection_mode: SelectionMode,
+        columns: Vec<ColumnSpec<T, Id>>,
+        row_id: impl Fn(&T) -> R + 'static,
+    ) -> Self {
+        Self::build_internal(root, mode, selection_mode, columns, Some(Box::new(row_id)))
+    }
+
+    fn build_internal(
+        root: gio::ListStore,
+        mode: TableMode<T>,
+        selection_mode: SelectionMode,
+        columns: Vec<ColumnSpec<T, Id>>,
+        row_id: Option<RowIdFn<T, R>>,
     ) -> Self {
         assert!(
             !columns.is_empty(),
@@ -288,6 +317,7 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId> TreeTable<T, Id> {
                 selection,
                 pin,
                 registered,
+                row_id,
                 style_class,
                 css_provider,
                 style: RefCell::new(TableStyle::default()),
@@ -410,6 +440,79 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId> TreeTable<T, Id> {
             first_pos,
         )?;
         extract_item::<T>(&obj)
+    }
+
+    /// Returns the domain row IDs of all currently selected rows.
+    ///
+    /// Returns an empty `Vec` if no `row_id` extractor was configured via
+    /// [`Self::with_row_id`].
+    pub fn selected_row_ids(&self) -> Vec<R> {
+        let Some(extract_id) = self.inner.row_id.as_ref() else {
+            return Vec::new();
+        };
+        self.selected_items()
+            .iter()
+            .map(|item| extract_id(item))
+            .collect()
+    }
+
+    /// Selects a single visible row matching `target_id`, clearing any existing selection.
+    ///
+    /// Returns `true` if a matching row was found and selected; otherwise clears
+    /// the selection and returns `false`.
+    pub fn select_row_id(&self, target_id: &R) -> bool {
+        let Some(extract_id) = self.inner.row_id.as_ref() else {
+            return false;
+        };
+        let list = self.inner.selection.upcast_ref::<gio::ListModel>();
+        for pos in 0..gio::prelude::ListModelExt::n_items(list) {
+            let Some(obj) = gio::prelude::ListModelExt::item(list, pos) else {
+                continue;
+            };
+            if let Some(item) = extract_item::<T>(&obj)
+                && &extract_id(&item) == target_id
+            {
+                return self.inner.selection.select_item(pos, true);
+            }
+        }
+        self.inner.selection.unselect_all();
+        false
+    }
+
+    /// Atomically replaces the selection with all visible rows matching `target_ids`.
+    ///
+    /// Returns the count of matched rows.
+    pub fn select_row_ids(&self, target_ids: &[R]) -> usize {
+        let Some(extract_id) = self.inner.row_id.as_ref() else {
+            return 0;
+        };
+        let list = self.inner.selection.upcast_ref::<gio::ListModel>();
+        let n = gio::prelude::ListModelExt::n_items(list);
+
+        let wanted: HashSet<&R> = target_ids.iter().collect();
+        let selected = gtk::Bitset::new_empty();
+        let mask = gtk::Bitset::new_empty();
+        if n > 0 {
+            mask.add_range(0, n);
+        }
+
+        let mut matched = 0;
+        if !wanted.is_empty() {
+            for pos in 0..n {
+                let Some(obj) = gio::prelude::ListModelExt::item(list, pos) else {
+                    continue;
+                };
+                if let Some(item) = extract_item::<T>(&obj)
+                    && wanted.contains(&extract_id(&item))
+                {
+                    selected.add(pos);
+                    matched += 1;
+                }
+            }
+        }
+
+        self.inner.selection.set_selection(&selected, &mask);
+        matched
     }
 
     /// Captures the current column order, hidden columns, and primary sort column.
