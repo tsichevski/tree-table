@@ -589,8 +589,11 @@ fn apply_width_policy(
             let px = px.max(1);
             scroller.set_hexpand(false);
             scroller.set_halign(gtk::Align::Start);
-            scroller.set_min_content_width(px);
+            // Set max before min: GTK requires min <= max (or -1), so
+            // raising the width from a smaller Fixed value would assert
+            // if min were set while the old, smaller max was still in place.
             scroller.set_max_content_width(px);
+            scroller.set_min_content_width(px);
             scroller.set_width_request(px);
         }
     }
