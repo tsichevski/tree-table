@@ -149,6 +149,21 @@ fn make_specs() -> Vec<ColumnSpec<TestNode>> {
     ]
 }
 
+fn make_col(id: &str, title: &str, expand: bool) -> ColumnSpec<TestNode> {
+    ColumnSpec::new(
+        id,
+        title,
+        || gtk::Label::new(None).upcast(),
+        |w, node: &TestNode| {
+            if let Some(label) = w.downcast_ref::<gtk::Label>() {
+                label.set_label(&node.name());
+            }
+        },
+        None,
+    )
+    .expand(expand)
+}
+
 fn test_flat_vs_tree_extraction() {
     let flat_root = gio::ListStore::new::<TestNode>();
     flat_root.append(&TestNode::new("alpha", None));
@@ -436,6 +451,240 @@ fn test_row_id_selection_and_memento_roundtrip() {
     }
 }
 
+fn test_expand_no_horizontal_overflow_with_capped_labels() {
+    // `width_chars` alone is a *floor*: a column's natural width follows the
+    // longest cell text, and `expand` only distributes surplus space. Capping
+    // `max_width_chars` is what lets columns shrink to fit the pane.
+    let root = gio::ListStore::new::<TestNode>();
+    root.append(&TestNode::new(
+        "a_very_long_item_name_that_would_overflow_the_window",
+        None,
+    ));
+    root.append(&TestNode::new(
+        "another_extremely_long_item_name_for_overflow_testing",
+        None,
+    ));
+
+    fn capped_label() -> gtk::Widget {
+        gtk::Label::builder()
+            .width_chars(6)
+            .max_width_chars(6)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .build()
+            .upcast()
+    }
+    let specs: Vec<ColumnSpec<TestNode>> = vec![
+        ColumnSpec::new(
+            "name",
+            "Name",
+            capped_label,
+            |w, node: &TestNode| {
+                if let Some(label) = w.downcast_ref::<gtk::Label>() {
+                    label.set_label(&node.name());
+                }
+            },
+            None,
+        ),
+        ColumnSpec::new(
+            "extra",
+            "Extra",
+            capped_label,
+            |w, node: &TestNode| {
+                if let Some(label) = w.downcast_ref::<gtk::Label>() {
+                    label.set_label(&format!("extra-{}", node.name()));
+                }
+            },
+            None,
+        ),
+    ];
+    let table = TreeTable::with_selection(
+        root,
+        TableMode::Flat,
+        SelectionMode::Single,
+        specs,
+    );
+    let win = gtk::Window::builder()
+        .default_width(980)
+        .default_height(560)
+        .child(table.widget())
+        .build();
+    win.present();
+    drain_idle();
+
+    let view = table.widget();
+    println!(
+        "expand probe: allocated={} hadj upper={:?} page_size={:?}",
+        view.width(),
+        view.hadjustment().map(|a| a.upper()),
+        view.hadjustment().map(|a| a.page_size()),
+    );
+    assert!(view.width() <= 980, "view allocated wider than window");
+    if let Some(hadj) = view.hadjustment() {
+        assert!(
+            hadj.upper() <= hadj.page_size() + 0.5,
+            "horizontal overflow in Expand: upper={} page_size={}",
+            hadj.upper(),
+            hadj.page_size()
+        );
+    }
+    win.close();
+}
+
+fn test_link_cell_caps_max_width_chars() {
+    let root = gio::ListStore::new::<TestNode>();
+    root.append(&TestNode::with_id(7, "target_item", None));
+    let specs: Vec<ColumnSpec<TestNode>> = vec![ColumnSpec::link(
+        "link",
+        "Link",
+        0.0,
+        12,
+        |node: &TestNode| node.name(),
+        |_| {},
+        None,
+    )];
+    let table = TreeTable::with_row_id(
+        root,
+        TableMode::Flat,
+        SelectionMode::Single,
+        specs,
+        |node: &TestNode| node.id(),
+    );
+    let win = gtk::Window::builder().child(table.widget()).build();
+    win.present();
+    drain_idle();
+
+    fn find_button(w: &gtk::Widget) -> Option<gtk::Button> {
+        if let Some(btn) = w.downcast_ref::<gtk::Button>()
+            && btn.has_css_class("link")
+        {
+            return Some(btn.clone());
+        }
+        let mut child = w.first_child();
+        while let Some(c) = child {
+            if let Some(found) = find_button(&c) {
+                return Some(found);
+            }
+            child = c.next_sibling();
+        }
+        None
+    }
+    let link_btn = find_button(table.widget().upcast_ref()).expect("bound LinkCell button");
+    let label = link_btn
+        .child()
+        .and_downcast::<gtk::Label>()
+        .expect("LinkCell child label");
+    // Input 12 must be clamped to the 4..=8 shrinkable range.
+    assert_eq!(label.max_width_chars(), 8);
+    assert_eq!(label.width_chars(), 8);
+    win.close();
+}
+
+fn test_table_width_expand_and_fixed() {
+    use tree_table::TableWidth;
+
+    let root = gio::ListStore::new::<TestNode>();
+    root.append(&TestNode::new("alpha", None));
+    let table = TreeTable::with_selection(
+        root,
+        TableMode::Flat,
+        SelectionMode::Single,
+        vec![make_col("name", "Name", false), make_col("extra", "Extra", true)],
+    );
+
+    // Fresh tables start in Expand: auto-sized columns expand, view fills pane.
+    assert_eq!(table.table_width(), TableWidth::Expand);
+    assert!(table.widget().hexpands());
+    assert_eq!(table.widget().halign(), gtk::Align::Fill);
+    let cols = table.columns();
+    assert!(cols[0].column.expands());
+    assert!(cols[1].column.expands());
+
+    // A user-resized (fixed_width) column must not be force-expanded.
+    cols[0].column.set_fixed_width(185);
+    table.set_table_width(TableWidth::Fixed(560));
+    assert_eq!(table.table_width(), TableWidth::Fixed(560));
+    assert!(!table.widget().hexpands());
+    assert_eq!(table.widget().halign(), gtk::Align::Start);
+    assert_eq!(table.widget().width_request(), 560);
+    let cols = table.columns();
+    assert!(!cols[0].column.expands(), "Fixed restores spec expand (false)");
+    assert!(cols[1].column.expands(), "Fixed restores spec expand (true)");
+
+    table.set_table_width(TableWidth::Expand);
+    let cols = table.columns();
+    assert!(!cols[0].column.expands(), "fixed_width column stays non-expanding");
+    assert!(cols[1].column.expands());
+}
+
+fn test_row_activation_and_link_column() {
+    use std::rc::Rc;
+
+    let root = gio::ListStore::new::<TestNode>();
+    root.append(&TestNode::with_id(42, "target_item", None));
+
+    let activated_id = Rc::new(Cell::new(0_u64));
+    let link_clicked_id = Rc::new(Cell::new(0_u64));
+
+    let link_clicked_clone = Rc::clone(&link_clicked_id);
+    let specs = vec![
+        make_col("name", "Name", false),
+        ColumnSpec::link(
+            "link",
+            "Link",
+            0.0,
+            12,
+            |node: &TestNode| node.name(),
+            move |node: &TestNode| {
+                link_clicked_clone.set(node.id());
+            },
+            None,
+        ),
+    ];
+
+    let table = TreeTable::with_row_id(
+        root,
+        TableMode::Flat,
+        SelectionMode::Single,
+        specs,
+        |node: &TestNode| node.id(),
+    );
+
+    let activated_clone = Rc::clone(&activated_id);
+    table.connect_row_activated(move |node: &TestNode| {
+        activated_clone.set(node.id());
+    });
+
+    // Simulate row activation (`activate` signal emitted on row double-click / Enter).
+    table.widget().emit_by_name::<()>("activate", &[&0_u32]);
+    assert_eq!(activated_id.get(), 42);
+
+    // Mount in a window briefly so GTK realizes row 0 and binds the LinkCell button.
+    let win = gtk::Window::builder().child(table.widget()).build();
+    win.present();
+    drain_idle();
+
+    fn find_button(w: &gtk::Widget) -> Option<gtk::Button> {
+        if let Some(btn) = w.downcast_ref::<gtk::Button>()
+            && btn.has_css_class("link")
+        {
+            return Some(btn.clone());
+        }
+        let mut child = w.first_child();
+        while let Some(c) = child {
+            if let Some(found) = find_button(&c) {
+                return Some(found);
+            }
+            child = c.next_sibling();
+        }
+        None
+    }
+
+    let link_btn = find_button(table.widget().upcast_ref()).expect("bound LinkCell button");
+    link_btn.emit_clicked();
+    assert_eq!(link_clicked_id.get(), 42);
+    win.close();
+}
+
 fn main() {
     gtk::init().expect("GTK initialization failed (run under xvfb-run)");
     test_flat_vs_tree_extraction();
@@ -444,5 +693,9 @@ fn main() {
     test_flat_column_zero_unlocked_and_multi_selection();
     test_live_store_mutations_and_empty_branches();
     test_row_id_selection_and_memento_roundtrip();
+    test_row_activation_and_link_column();
+    test_table_width_expand_and_fixed();
+    test_expand_no_horizontal_overflow_with_capped_labels();
+    test_link_cell_caps_max_width_chars();
     println!("gtk_widget integration tests passed");
 }

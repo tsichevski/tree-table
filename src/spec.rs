@@ -19,10 +19,12 @@
 //! `gtk4-rs`, `.upcast()` lives on `glib::object::Cast`, which is brought into
 //! scope by importing `gtk::prelude::*`.
 
-use gtk::{gio, glib, prelude::*};
+use gtk::{gio, glib, prelude::*, subclass::prelude::*};
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
 use std::fmt::{Debug, Display};
 use std::hash::Hash;
+use std::rc::Rc;
 
 /// Trait implemented automatically for valid column identifier types.
 ///
@@ -82,6 +84,87 @@ pub enum SelectionMode {
     Multi,
 }
 
+/// Controls the horizontal sizing policy of the [`crate::TreeTable`] widget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TableWidth {
+    /// Expands horizontally to fill the available window or pane width (`hexpand = true`, `width-request = -1`).
+    #[default]
+    Expand,
+    /// Restricts the table widget to a fixed width in pixels (`hexpand = false`, `halign = Start`, `width-request = px`).
+    Fixed(i32),
+}
+
+mod link_cell_imp {
+    use super::*;
+
+    #[derive(Default)]
+    pub struct LinkCell {
+        pub bound_item: RefCell<Option<glib::Object>>,
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for LinkCell {
+        const NAME: &'static str = "TreeTableLinkCell";
+        type Type = super::LinkCell;
+        type ParentType = gtk::Button;
+    }
+
+    impl ObjectImpl for LinkCell {}
+    impl WidgetImpl for LinkCell {}
+    impl ButtonImpl for LinkCell {}
+}
+
+glib::wrapper! {
+    /// Frameless `.link`-styled `gtk::Button` holding the currently bound row object.
+    pub struct LinkCell(ObjectSubclass<link_cell_imp::LinkCell>)
+        @extends gtk::Button, gtk::Widget,
+        @implements gtk::Accessible, gtk::Actionable, gtk::Buildable, gtk::ConstraintTarget;
+}
+
+impl LinkCell {
+    fn new(xalign: f32, width_chars: i32) -> Self {
+        // `width_chars` is a *minimum* width: a large value floors the column
+        // width and prevents `GtkColumnView` from shrinking the column to fit
+        // a narrow pane under `TableWidth::Expand`. Clamp it to a small range
+        // and cap `max_width_chars` to the same value: without the cap the
+        // column's natural width follows the longest cell text and `expand`
+        // only distributes surplus space, so the column still overflows a
+        // narrow pane. With both bounds set, overflowing text ellipsizes
+        // instead of forcing horizontal scroll.
+        let clamped = width_chars.clamp(4, 8);
+        let label = gtk::Label::builder()
+            .xalign(xalign)
+            .width_chars(clamped)
+            .max_width_chars(clamped)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .build();
+        let btn: Self = glib::Object::builder()
+            .property("child", &label)
+            .property("has-frame", false)
+            .property("halign", gtk::Align::Start)
+            .build();
+        btn.add_css_class("link");
+        btn
+    }
+
+    pub(crate) fn set_bound_item(&self, item: Option<glib::Object>) {
+        *self.imp().bound_item.borrow_mut() = item;
+    }
+
+    fn bound_item(&self) -> Option<glib::Object> {
+        self.imp().bound_item.borrow().clone()
+    }
+
+    fn set_link_label(&self, text: &str) {
+        if let Some(label) = self.child().and_downcast::<gtk::Label>() {
+            label.set_label(text);
+        }
+    }
+}
+
+/// Closure returning dynamic hover tooltip text for a row item `&T`.
+pub type TooltipFn<T> = Box<dyn Fn(&T) -> String + 'static>;
+
 /// Declarative specification for a single column in [`crate::TreeTable`].
 pub struct ColumnSpec<T: glib::object::IsA<glib::Object>, Id: ColumnId = String> {
     /// Stable caller-assigned identifier used in [`TableMemento`] and lookups.
@@ -97,7 +180,7 @@ pub struct ColumnSpec<T: glib::object::IsA<glib::Object>, Id: ColumnId = String>
     /// Tooltip callback: given a reference to the row item, it returns the
     /// full text to display in a tooltip when the user hovers the cell.
     /// Set to `None` for no tooltip.
-    pub tooltip_text: Option<Box<dyn Fn(&T) -> String + 'static>>,
+    pub tooltip_text: Option<TooltipFn<T>>,
     /// Optional per-column sorter combined into `gtk::ColumnView::sorter()`.
     pub sorter: Option<gtk::Sorter>,
     /// Factory callback allocating an unbound widget for a cell slot.
@@ -113,7 +196,7 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId> ColumnSpec<T, Id> {
         title: impl Into<String>,
         make_cell: impl Fn() -> gtk::Widget + 'static,
         bind_cell: impl Fn(&gtk::Widget, &T) + 'static,
-        tooltip_text: Option<Box<dyn Fn(&T) -> String + 'static>>,
+        tooltip_text: Option<TooltipFn<T>>,
     ) -> Self {
         Self {
             id: id.into(),
@@ -126,6 +209,51 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId> ColumnSpec<T, Id> {
             bind_cell: Box::new(bind_cell),
             tooltip_text,
         }
+    }
+
+    /// Creates a single-click hyperlink column rendered with a frameless
+    /// `.link`-styled button wrapping an ellipsized `gtk::Label`.
+    ///
+    /// Clicking the link text invokes `on_click(&item)` immediately without
+    /// requiring a double-click, while clicking elsewhere in the row selects
+    /// the row normally.
+    ///
+    /// `width_chars` is the label's *minimum* width and is clamped to
+    /// `4..=8` so the column can shrink to fit a narrow pane under
+    /// [`TableWidth::Expand`] instead of forcing horizontal scrolling.
+    pub fn link(
+        id: impl Into<Id>,
+        title: impl Into<String>,
+        xalign: f32,
+        width_chars: i32,
+        label_fn: impl Fn(&T) -> String + 'static,
+        on_click: impl Fn(&T) + 'static,
+        tooltip_text: Option<TooltipFn<T>>,
+    ) -> Self {
+        let on_click = Rc::new(on_click);
+        let label_fn = Rc::new(label_fn);
+
+        let make_cell = move || {
+            let link_btn = LinkCell::new(xalign, width_chars);
+            let on_click = Rc::clone(&on_click);
+            link_btn.connect_clicked(move |btn| {
+                if let Some(obj) = btn.bound_item()
+                    && let Some(item) = obj.downcast_ref::<T>()
+                {
+                    on_click(item);
+                }
+            });
+            link_btn.upcast()
+        };
+
+        let bind_cell = move |widget: &gtk::Widget, item: &T| {
+            if let Some(link_btn) = widget.downcast_ref::<LinkCell>() {
+                link_btn.set_link_label(&label_fn(item));
+                link_btn.set_bound_item(Some(item.clone().upcast()));
+            }
+        };
+
+        Self::new(id, title, make_cell, bind_cell, tooltip_text)
     }
 
     /// Overrides the initial visibility of this column.

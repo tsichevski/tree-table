@@ -35,7 +35,7 @@ use crate::model::{bind_model, extract_item, extract_row};
 use crate::pin::PinnedColumn;
 use crate::spec::{
     BindCellFn, ColumnId, ColumnSpec, MakeCellFn, RowId, RowIdFn, SelectionMode, TableMemento,
-    TableMode, TableStyle,
+    TableMode, TableStyle, TableWidth, TooltipFn,
 };
 
 static NEXT_STYLE_ID: AtomicUsize = AtomicUsize::new(1);
@@ -169,6 +169,9 @@ struct RegisteredColumn<Id: ColumnId> {
     id: Id,
     title: String,
     column: gtk::ColumnViewColumn,
+    /// [`ColumnSpec::expand`] as configured by the caller. Restored by
+    /// [`TreeTable::set_table_width`] when switching to [`TableWidth::Fixed`].
+    default_expand: bool,
 }
 
 struct TreeTableInner<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> {
@@ -180,6 +183,7 @@ struct TreeTableInner<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId
     style_class: String,
     css_provider: gtk::CssProvider,
     style: RefCell<TableStyle>,
+    table_width: RefCell<TableWidth>,
 }
 
 impl<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> Drop for TreeTableInner<T, Id, R> {
@@ -236,6 +240,54 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> TreeTable<T, Id
         row_id: impl Fn(&T) -> R + 'static,
     ) -> Self {
         Self::build_internal(root, mode, selection_mode, columns, Some(Box::new(row_id)))
+    }
+
+    /// Sets whether the table expands to fill its parent pane or is restricted
+    /// to a fixed pixel width.
+    ///
+    /// This only configures the underlying `gtk::ColumnView` and its columns;
+    /// it never touches a parent `gtk::ScrolledWindow`. Callers embedding
+    /// `table.widget()` in a `gtk::ScrolledWindow` must configure that scroller
+    /// themselves (see the `apply_width_policy` helper in `examples/demo.rs`):
+    /// for [`TableWidth::Fixed(px)`] cap it with
+    /// `set_min_content_width(px)` / `set_max_content_width(px)` and
+    /// `set_propagate_natural_width(false)`, otherwise the scroller keeps the
+    /// `ColumnView`'s natural width and the viewport stretches across the pane.
+    ///
+    /// * [`TableWidth::Expand`]: `hexpand = true`, `halign = Fill`,
+    ///   `width_request = -1`, and `expand = true` on every column without an
+    ///   explicit user-resized `fixed_width`, so the table fills the pane.
+    /// * [`TableWidth::Fixed`]: `hexpand = false`, `halign = Start`,
+    ///   `width_request = px`, and each column's configured
+    ///   [`ColumnSpec::expand`](crate::ColumnSpec::expand) flag is restored.
+    pub fn set_table_width(&self, width: TableWidth) {
+        match width {
+            TableWidth::Expand => {
+                self.inner.view.set_hexpand(true);
+                self.inner.view.set_halign(gtk::Align::Fill);
+                self.inner.view.set_width_request(-1);
+                for entry in &self.inner.registered {
+                    if entry.column.fixed_width() <= 0 {
+                        entry.column.set_expand(true);
+                    }
+                }
+            }
+            TableWidth::Fixed(px) => {
+                let px = px.max(1);
+                self.inner.view.set_hexpand(false);
+                self.inner.view.set_halign(gtk::Align::Start);
+                self.inner.view.set_width_request(px);
+                for entry in &self.inner.registered {
+                    entry.column.set_expand(entry.default_expand);
+                }
+            }
+        }
+        *self.inner.table_width.borrow_mut() = width;
+    }
+
+    /// Returns the currently active [`TableWidth`] policy.
+    pub fn table_width(&self) -> TableWidth {
+        *self.inner.table_width.borrow()
     }
 
     fn build_internal(
@@ -303,6 +355,7 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> TreeTable<T, Id
                 id: spec.id,
                 title: spec.title,
                 column,
+                default_expand: spec.expand,
             });
         }
 
@@ -311,7 +364,7 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> TreeTable<T, Id
 
         let selection = bind_model::<T>(&view, root, mode, selection_mode);
 
-        Self {
+        let table = Self {
             inner: Rc::new(TreeTableInner {
                 view,
                 selection,
@@ -321,9 +374,15 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> TreeTable<T, Id
                 style_class,
                 css_provider,
                 style: RefCell::new(TableStyle::default()),
+                table_width: RefCell::new(TableWidth::default()),
             }),
             _marker: PhantomData,
-        }
+        };
+        // Apply the default policy so a freshly built table already expands
+        // (and its auto-sized columns share the pane) before the caller
+        // optionally calls `set_table_width`.
+        table.set_table_width(TableWidth::default());
+        table
     }
 
     /// Returns the underlying `gtk::ColumnView`.
@@ -334,6 +393,28 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> TreeTable<T, Id
     /// Returns the active `gtk::SelectionModel` (`SingleSelection` or `MultiSelection`).
     pub fn selection(&self) -> &gtk::SelectionModel {
         &self.inner.selection
+    }
+
+    /// Connects a callback invoked when the user double-clicks a row or
+    /// presses `Enter` / `Space` on the focused row.
+    ///
+    /// Automatically unwraps `gtk::TreeListRow` in `TableMode::Tree` so the
+    /// handler always receives `&T`. Returns the `glib::SignalHandlerId` so
+    /// callers can disconnect it if needed.
+    pub fn connect_row_activated<F>(&self, f: F) -> glib::SignalHandlerId
+    where
+        F: Fn(&T) + 'static,
+    {
+        let inner = &self.inner;
+        let selection = inner.selection.clone();
+        inner.view.connect_activate(move |_, pos| {
+            let list = selection.upcast_ref::<gio::ListModel>();
+            if let Some(obj) = gio::prelude::ListModelExt::item(list, pos)
+                && let Some(item) = extract_item::<T>(&obj)
+            {
+                f(&item);
+            }
+        })
     }
 
     /// Returns `true` when column `0` is pinned (`TableMode::Tree`).
@@ -450,10 +531,7 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> TreeTable<T, Id
         let Some(extract_id) = self.inner.row_id.as_ref() else {
             return Vec::new();
         };
-        self.selected_items()
-            .iter()
-            .map(|item| extract_id(item))
-            .collect()
+        self.selected_items().iter().map(&extract_id).collect()
     }
 
     /// Selects a single visible row matching `target_id`, clearing any existing selection.
@@ -647,6 +725,11 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> TreeTable<T, Id
                 reg.column.set_visible(visible);
                 let fixed_w = width_map.get(id).copied().unwrap_or(-1);
                 reg.column.set_fixed_width(fixed_w);
+                // An explicitly sized column keeps its width instead of
+                // absorbing leftover space under `TableWidth::Expand`.
+                if fixed_w > 0 {
+                    reg.column.set_expand(false);
+                }
             }
         }
 
@@ -731,7 +814,7 @@ fn build_column_factory<T: glib::object::IsA<glib::Object>>(
     cell_name: String,
     make_cell: MakeCellFn,
     bind_cell: BindCellFn<T>,
-    tooltip_text: Option<Box<dyn Fn(&T) -> String + 'static>>,
+    tooltip_text: Option<TooltipFn<T>>,
 ) -> gtk::SignalListItemFactory {
     let factory = gtk::SignalListItemFactory::new();
 
@@ -766,36 +849,36 @@ fn build_column_factory<T: glib::object::IsA<glib::Object>>(
                 expander.set_list_row(list_row.as_ref());
                 if let Some(inner) = expander.child() {
                     bind_cell(&inner, &item);
-                    // Set tooltip if configured (for tree column expander child)
                     if let Some(tooltip_fn) = &tooltip_text {
-                        if let Some(label) = inner.downcast_ref::<gtk::Label>() {
-                            let text = tooltip_fn(&item);
-                            label.set_tooltip_text(Some(&text));
-                        }
+                        let text = tooltip_fn(&item);
+                        inner.set_tooltip_text(Some(&text));
                     }
                 }
             }
         } else if let Some(content) = cell.child() {
             bind_cell(&content, &item);
-            // Set tooltip if configured
             if let Some(tooltip_fn) = &tooltip_text {
-                if let Some(label) = content.downcast_ref::<gtk::Label>() {
-                    let text = tooltip_fn(&item);
-                    label.set_tooltip_text(Some(&text));
-                }
+                let text = tooltip_fn(&item);
+                content.set_tooltip_text(Some(&text));
             }
         }
     });
 
-    if use_expander {
-        factory.connect_unbind(|_, obj| {
-            if let Some(cell) = obj.downcast_ref::<gtk::ColumnViewCell>()
-                && let Some(expander) = cell.child().and_downcast::<gtk::TreeExpander>()
-            {
+    factory.connect_unbind(move |_, obj| {
+        let Some(cell) = obj.downcast_ref::<gtk::ColumnViewCell>() else {
+            return;
+        };
+        if use_expander {
+            if let Some(expander) = cell.child().and_downcast::<gtk::TreeExpander>() {
+                if let Some(link) = expander.child().and_downcast::<crate::spec::LinkCell>() {
+                    link.set_bound_item(None);
+                }
                 expander.set_list_row(None);
             }
-        });
-    }
+        } else if let Some(link) = cell.child().and_downcast::<crate::spec::LinkCell>() {
+            link.set_bound_item(None);
+        }
+    });
 
     factory
 }

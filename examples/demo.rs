@@ -1,100 +1,45 @@
-//! Interactive demo application for `tree-table`.
+//! Interactive GTK 4 demo application showcasing `tree-table`.
 //!
 //! Run with:
 //! ```bash
 //! G_DEBUG=fatal-criticals cargo run --example demo
 //! ```
-//!
-//! Setting `G_DEBUG=fatal-criticals` turns any GLib/GTK warning or critical
-//! (such as an invalid GObject cast or re-entrant signal mutation) into an
-//! immediate abort during interactive testing.
-//!
-//! # Learning Walkthrough
-//!
-//! 1. **GObject row model ([`DemoItem`])**: `gio::ListStore`,
-//!    `gtk::PropertyExpression`, `gtk::StringSorter`, and `gtk::NumericSorter`
-//!    all operate on `glib::Object` properties. Subclassing `glib::Object` via
-//!    `mod imp` + `glib::wrapper!` exposes `id`, `name`, `kind`, `size`, `modified`
-//!    (Unix epoch seconds as `i64`), and `notes` to GTK sorters while storing
-//!    an optional child `gio::ListStore` directly in Rust interior mutability
-//!    (`RefCell`).
-//! 2. **Date columns (`modified`)**: Store the raw timestamp as `i64` epoch
-//!    seconds so `gtk::NumericSorter` sorts chronologically, and format it
-//!    for display with `glib::DateTime::from_unix_local` inside `bind_cell`.
-//! 3. **Shared [`ColumnSpec`] definitions ([`demo_columns`])**: The exact same
-//!    columns drive both `TableMode::Tree` and `TableMode::Flat`. None of the
-//!    columns sets `.expand(true)`, and each label specifies an initial
-//!    `width_chars`, so dragging column `0` keeps its dragged `fixed-width`
-//!    and dropping headers onto sibling columns works cleanly.
-//! 4. **Mode & selection switching (`build_ui`)**: Toggling between Tree and
-//!    Flat modes or between `SelectionMode::Single` and `SelectionMode::Multi`
-//!    rebuilds `TreeTable<DemoItem, String, u64>`, replaces the child inside
-//!    `gtk::ScrolledWindow`, attaches a fresh [`build_column_picker`] popover
-//!    to the toolbar `gtk::MenuButton`, and wires `connect_selection_changed`.
-//! 5. **Full [`TableMemento`] snapshot & tampered restore**: Clicking `Snapshot`
-//!    captures column order, hidden columns, sort column/direction, expanded
-//!    tree branches, selected domain row IDs, and horizontal/vertical scroll
-//!    offsets into a single `TableMemento<String, u64>` via `snapshot_memento()`.
-//!    Clicking `Restore` before saving a snapshot applies a tampered memento
-//!    that tries to hide `"name"`, expands `"src"` (`id=1`), selects rows `[101, 3]`,
-//!    and scrolls down.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::OnceLock;
 
 use gtk::{gio, glib, prelude::*, subclass::prelude::*};
 use tree_table::{
-    ColumnSpec, SelectionMode, TableMemento, TableMode, TreeTable, build_column_picker,
-    spec::TableStyle,
+    ColumnSpec, SelectionMode, TableMemento, TableMode, TableStyle, TableWidth, TreeTable,
+    build_column_picker,
 };
 
-/// Private GObject implementation module (`glib::object_subclass` convention).
 mod imp {
     use super::*;
-    use std::cell::Cell;
-    use std::sync::OnceLock;
 
-    /// Backing storage for [`super::DemoItem`].
-    ///
-    /// GObject instances are reference-counted and handed out via shared `&self`
-    /// references across signals and closures, so mutable fields use `RefCell`
-    /// (for heap values like `String`/`Option`) and `Cell` (for `Copy` scalars).
     #[derive(Default)]
     pub struct DemoItem {
-        /// Unique domain row identifier used with `TreeTable::with_row_id`.
         pub id: Cell<u64>,
-        /// Display name shown in primary column `0`.
         pub name: RefCell<String>,
-        /// Category string shown in the `Kind` column.
         pub kind: RefCell<String>,
-        /// Numeric byte size sorted with `gtk::NumericSorter`.
         pub size: Cell<u64>,
-        /// Modification timestamp (Unix epoch seconds) sorted numerically.
         pub modified: Cell<i64>,
-        /// Optional description shown when the `Notes` column is enabled.
         pub notes: RefCell<String>,
-        /// Child store for branch rows in tree mode (`None` for leaf rows).
-        pub children: RefCell<Option<gio::ListStore>>,
-        /// Author string shown in the new `Author` column.
         pub author: RefCell<String>,
-        /// Priority value shown in the new `Priority` column.
-        pub priority: Cell<u32>,
-        /// Status string shown in the new `Status` column.
+        pub priority: RefCell<String>,
         pub status: RefCell<String>,
-        /// Last access timestamp (Unix epoch seconds) shown in the new `Last Accessed` column.
         pub last_accessed: Cell<i64>,
+        pub children: RefCell<Option<gio::ListStore>>,
     }
 
     #[glib::object_subclass]
     impl ObjectSubclass for DemoItem {
-        // Must be globally unique within the process's GType registry.
         const NAME: &'static str = "TreeTableDemoItem";
         type Type = super::DemoItem;
     }
 
     impl ObjectImpl for DemoItem {
-        /// Declares GObject properties once so `gtk::PropertyExpression` can
-        /// look them up by name when sorting columns.
         fn properties() -> &'static [glib::ParamSpec] {
             static PROPERTIES: OnceLock<Vec<glib::ParamSpec>> = OnceLock::new();
             PROPERTIES.get_or_init(|| {
@@ -106,14 +51,13 @@ mod imp {
                     glib::ParamSpecInt64::builder("modified").build(),
                     glib::ParamSpecString::builder("notes").build(),
                     glib::ParamSpecString::builder("author").build(),
-                    glib::ParamSpecUInt::builder("priority").build(),
+                    glib::ParamSpecString::builder("priority").build(),
                     glib::ParamSpecString::builder("status").build(),
-                    glib::ParamSpecInt64::builder("lastaccessed").build(),
+                    glib::ParamSpecInt64::builder("last-accessed").build(),
                 ]
             })
         }
 
-        /// Reads a property into a dynamically typed `glib::Value`.
         fn property(&self, _id: usize, pspec: &glib::ParamSpec) -> glib::Value {
             match pspec.name() {
                 "id" => self.id.get().to_value(),
@@ -123,48 +67,32 @@ mod imp {
                 "modified" => self.modified.get().to_value(),
                 "notes" => self.notes.borrow().to_value(),
                 "author" => self.author.borrow().to_value(),
-                "priority" => self.priority.get().to_value(),
+                "priority" => self.priority.borrow().to_value(),
                 "status" => self.status.borrow().to_value(),
-                "lastaccessed" => self.last_accessed.get().to_value(),
+                "last-accessed" => self.last_accessed.get().to_value(),
                 other => unimplemented!("unknown property: {other}"),
             }
         }
 
-        /// Writes a `glib::Value` into backing storage (used by `Object::builder()`).
         fn set_property(&self, _id: usize, value: &glib::Value, pspec: &glib::ParamSpec) {
             match pspec.name() {
-                "id" => {
-                    self.id.set(value.get().expect("id must be a u64"));
-                }
-                "name" => {
-                    *self.name.borrow_mut() = value.get().expect("name must be a String");
-                }
-                "kind" => {
-                    *self.kind.borrow_mut() = value.get().expect("kind must be a String");
-                }
-                "size" => {
-                    self.size.set(value.get().expect("size must be a u64"));
-                }
+                "id" => self.id.set(value.get().expect("id must be u64")),
+                "name" => *self.name.borrow_mut() = value.get().expect("name must be String"),
+                "kind" => *self.kind.borrow_mut() = value.get().expect("kind must be String"),
+                "size" => self.size.set(value.get().expect("size must be u64")),
                 "modified" => {
                     self.modified
-                        .set(value.get().expect("modified must be an i64"));
+                        .set(value.get().expect("modified must be i64"));
                 }
-                "notes" => {
-                    *self.notes.borrow_mut() = value.get().expect("notes must be a String");
-                }
-                "author" => {
-                    *self.author.borrow_mut() = value.get().expect("author must be a String");
-                }
+                "notes" => *self.notes.borrow_mut() = value.get().expect("notes must be String"),
+                "author" => *self.author.borrow_mut() = value.get().expect("author must be String"),
                 "priority" => {
-                    self.priority
-                        .set(value.get().expect("priority must be a u32"));
+                    *self.priority.borrow_mut() = value.get().expect("priority must be String");
                 }
-                "status" => {
-                    *self.status.borrow_mut() = value.get().expect("status must be a String");
-                }
-                "lastaccessed" => {
+                "status" => *self.status.borrow_mut() = value.get().expect("status must be String"),
+                "last-accessed" => {
                     self.last_accessed
-                        .set(value.get().expect("lastaccessed must be an i64"));
+                        .set(value.get().expect("last-accessed must be i64"));
                 }
                 other => unimplemented!("unknown property: {other}"),
             }
@@ -173,13 +101,11 @@ mod imp {
 }
 
 glib::wrapper! {
-    /// GObject row model shared by both the `Flat` and `Tree` demo views.
     pub struct DemoItem(ObjectSubclass<imp::DemoItem>);
 }
 
 impl DemoItem {
-    /// Constructs a `DemoItem` via GObject property builder and attaches an
-    /// optional child `gio::ListStore`.
+    #[allow(clippy::too_many_arguments)]
     fn new(
         id: u64,
         name: &str,
@@ -188,12 +114,12 @@ impl DemoItem {
         modified: i64,
         notes: &str,
         author: &str,
-        priority: u32,
+        priority: &str,
         status: &str,
         last_accessed: i64,
         children: Option<gio::ListStore>,
     ) -> Self {
-        let item: Self = glib::Object::builder()
+        let obj: Self = glib::Object::builder()
             .property("id", id)
             .property("name", name)
             .property("kind", kind)
@@ -203,11 +129,10 @@ impl DemoItem {
             .property("author", author)
             .property("priority", priority)
             .property("status", status)
-            .property("lastaccessed", last_accessed)
+            .property("last-accessed", last_accessed)
             .build();
-        // `children` holds a `gio::ListStore` directly in Rust rather than as a GObject property.
-        *item.imp().children.borrow_mut() = children;
-        item
+        *obj.imp().children.borrow_mut() = children;
+        obj
     }
 
     fn id(&self) -> u64 {
@@ -238,7 +163,7 @@ impl DemoItem {
         self.property("author")
     }
 
-    fn priority(&self) -> u32 {
+    fn priority(&self) -> String {
         self.property("priority")
     }
 
@@ -247,612 +172,369 @@ impl DemoItem {
     }
 
     fn last_accessed(&self) -> i64 {
-        self.property("lastaccessed")
+        self.property("last-accessed")
     }
 
-    /// Clones the reference-counted `gio::ListStore` handle (cheap pointer bump).
     fn children(&self) -> Option<gio::ListStore> {
         self.imp().children.borrow().clone()
     }
 }
 
-/// Formats Unix epoch seconds into `YYYY-MM-DD HH:MM` in the local timezone
-/// using GLib's built-in `DateTime` (no extra date crate required).
-fn format_unix_timestamp(epoch_secs: i64) -> String {
-    glib::DateTime::from_unix_local(epoch_secs)
+fn format_bytes(bytes: u64) -> String {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * KIB;
+    if bytes >= MIB {
+        format!("{:.1} MiB", bytes as f64 / MIB as f64)
+    } else if bytes >= KIB {
+        format!("{:.1} KiB", bytes as f64 / KIB as f64)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn format_timestamp(unix_secs: i64) -> String {
+    glib::DateTime::from_unix_local(unix_secs)
         .and_then(|dt| dt.format("%Y-%m-%d %H:%M"))
         .map(|s| s.to_string())
         .unwrap_or_else(|_| "—".to_owned())
 }
 
-/// Builds a two-level directory tree for `TableMode::Tree`.
-fn build_tree_store() -> gio::ListStore {
-    let src_children = gio::ListStore::new::<DemoItem>();
-    // Double the original source items
-    src_children.append(&DemoItem::new(
-        101,
-        "widget.rs",
-        "Rust source",
-        11_420,
-        1_766_314_800,
-        "TreeTable controller",
-        "Alice",
-        3,
-        "Active",
-        1_766_314_800,
-        None,
-    ));
-    src_children.append(&DemoItem::new(
-        102,
-        "pin.rs",
-        "Rust source",
-        1_980,
-        1_766_142_000,
-        "Index-0 lock guard",
-        "Bob",
-        1,
-        "Pending",
-        1_766_142_000,
-        None,
-    ));
-    src_children.append(&DemoItem::new(
-        103,
-        "model.rs",
-        "Rust source",
-        1_120,
-        1_765_969_200,
-        "Flat/Tree pipeline",
-        "Charlie",
-        5,
-        "Review",
-        1_765_969_200,
-        None,
-    ));
-    src_children.append(&DemoItem::new(
-        104,
-        "picker.rs",
-        "Rust source",
-        4_310,
-        1_766_228_400,
-        "Column chooser popover",
-        "Diana",
-        2,
-        "Done",
-        1_766_228_400,
-        None,
-    ));
-    src_children.append(&DemoItem::new(
-        106,
-        "theme.json",
-        "JSON config",
-        2_560,
-        1_766_100_000,
-        "UI themes",
-        "Eve",
-        4,
-        "Active",
-        1_766_050_000,
-        None,
-    ));
-    // Additional source items
-    src_children.append(&DemoItem::new(
-        107,
-        "main.rs",
-        "Rust source",
-        8_200,
-        1_766_400_000,
-        "Entry point",
-        "Frank",
-        2,
-        "Active",
-        1_766_300_000,
-        None,
-    ));
-    src_children.append(&DemoItem::new(
-        108,
-        "lib.rs",
-        "Rust source",
-        5_500,
-        1_766_250_000,
-        "Library code",
-        "Grace",
-        3,
-        "Review",
-        1_766_200_000,
-        None,
-    ));
-    src_children.append(&DemoItem::new(
-        109,
-        "utils.rs",
-        "Rust source",
-        2_800,
-        1_766_150_000,
-        "Utility functions",
-        "Hank",
-        1,
-        "Done",
-        1_766_100_000,
-        None,
-    ));
-
-    let docs_children = gio::ListStore::new::<DemoItem>();
-    docs_children.append(&DemoItem::new(
-        201,
-        "README.md",
-        "Markdown",
-        3_640,
-        1_766_318_400,
-        "Project overview",
-        "Ivy",
-        1,
-        "Published",
-        1_766_318_400,
-        None,
-    ));
-    docs_children.append(&DemoItem::new(
-        202,
-        "CHANGELOG.md",
-        "Markdown",
-        1_280,
-        1_766_200_000,
-        "Recent changes",
-        "Jack",
-        3,
-        "Draft",
-        1_766_180_000,
-        None,
-    ));
-    docs_children.append(&DemoItem::new(
-        203,
-        "API.md",
-        "Markdown",
-        8_000,
-        1_766_000_000,
-        "API reference",
-        "Kate",
-        2,
-        "Review",
-        1_766_000_000,
-        None,
-    ));
-    // Additional docs items
-    docs_children.append(&DemoItem::new(
-        204,
-        "CONTRIBUTING.md",
-        "Markdown",
-        1_500,
-        1_766_300_000,
-        "Contribution guide",
-        "Leo",
-        1,
-        "Pending",
-        1_766_290_000,
-        None,
-    ));
-    docs_children.append(&DemoItem::new(
-        205,
-        "LICENSE",
-        "Text",
-        500,
-        1_766_100_000,
-        "Software license",
-        "Mia",
-        2,
-        "Approved",
-        1_766_080_000,
-        None,
-    ));
-
-    let root = gio::ListStore::new::<DemoItem>();
-    root.append(&DemoItem::new(
-        1,
-        "src",
-        "Directory",
-        18_830,
-        1_766_314_800,
-        "Library modules",
-        "Nick",
-        2,
-        "Active",
-        1_766_310_000,
-        Some(src_children),
-    ));
-    root.append(&DemoItem::new(
-        2,
-        "docs",
-        "Directory",
-        3_640,
-        1_766_318_400,
-        "Documentation",
-        "Olivia",
-        4,
-        "Published",
-        1_766_315_000,
-        Some(docs_children),
-    ));
-    root.append(&DemoItem::new(
-        3,
-        "Cargo.toml",
-        "TOML manifest",
-        420,
-        1_765_796_400,
-        "Crate metadata",
-        "Paul",
-        1,
-        "Pending",
-        1_765_790_000,
-        None,
-    ));
-    root.append(&DemoItem::new(
-        4,
-        "README.md",
-        "Markdown",
-        10_000,
-        1_766_500_000,
-        "Project readme",
-        "Quinn",
-        3,
-        "Published",
-        1_766_400_000,
-        None,
-    ));
-    root
-}
-
-/// Builds a single-level store for `TableMode::Flat`.
-fn build_flat_store() -> gio::ListStore {
-    let root = gio::ListStore::new::<DemoItem>();
-    root.append(&DemoItem::new(
-        101,
-        "widget.rs",
-        "Rust source",
-        11_420,
-        1_766_314_800,
-        "TreeTable controller",
-        "Alice",
-        3,
-        "Active",
-        1_766_314_800,
-        None,
-    ));
-    root.append(&DemoItem::new(
-        102,
-        "pin.rs",
-        "Rust source",
-        1_980,
-        1_766_142_000,
-        "Index-0 lock guard",
-        "Bob",
-        1,
-        "Pending",
-        1_766_142_000,
-        None,
-    ));
-    root.append(&DemoItem::new(
-        103,
-        "model.rs",
-        "Rust source",
-        1_120,
-        1_765_969_200,
-        "Flat/Tree pipeline",
-        "Charlie",
-        5,
-        "Review",
-        1_765_969_200,
-        None,
-    ));
-    root.append(&DemoItem::new(
-        104,
-        "picker.rs",
-        "Rust source",
-        4_310,
-        1_766_228_400,
-        "Column chooser popover",
-        "Diana",
-        2,
-        "Done",
-        1_766_228_400,
-        None,
-    ));
-    root.append(&DemoItem::new(
-        105,
-        "spec.rs",
-        "Rust source",
-        1_650,
-        1_766_055_600,
-        "ColumnSpec & TableConfig",
-        "Eve",
-        2,
-        "Active",
-        1_766_050_000,
-        None,
-    ));
-    root.append(&DemoItem::new(
-        106,
-        "theme.json",
-        "JSON config",
-        2_560,
-        1_766_100_000,
-        "UI themes",
-        "Frank",
-        4,
-        "Pending",
-        1_766_100_000,
-        None,
-    ));
-    root.append(&DemoItem::new(
-        202,
-        "CHANGELOG.md",
-        "Markdown",
-        1_280,
-        1_766_200_000,
-        "Recent changes",
-        "Grace",
-        3,
-        "Draft",
-        1_766_180_000,
-        None,
-    ));
-    root.append(&DemoItem::new(
-        203,
-        "API.md",
-        "Markdown",
-        8_000,
-        1_766_000_000,
-        "API reference",
-        "Hank",
-        1,
-        "Review",
-        1_766_000_000,
-        None,
-    ));
-    root.append(&DemoItem::new(
-        107,
-        "main.rs",
-        "Rust source",
-        8_200,
-        1_766_400_000,
-        "Entry point",
-        "Ivy",
-        2,
-        "Active",
-        1_766_300_000,
-        None,
-    ));
-    root.append(&DemoItem::new(
-        108,
-        "lib.rs",
-        "Rust source",
-        5_500,
-        1_766_250_000,
-        "Library code",
-        "Jack",
-        3,
-        "Review",
-        1_766_200_000,
-        None,
-    ));
-    root.append(&DemoItem::new(
-        109,
-        "utils.rs",
-        "Rust source",
-        2_800,
-        1_766_150_000,
-        "Utility functions",
-        "Kate",
-        1,
-        "Done",
-        1_766_100_000,
-        None,
-    ));
-    root.append(&DemoItem::new(
-        204,
-        "CONTRIBUTING.md",
-        "Markdown",
-        1_500,
-        1_766_300_000,
-        "Contribution guide",
-        "Leo",
-        1,
-        "Pending",
-        1_766_290_000,
-        None,
-    ));
-    root.append(&DemoItem::new(
-        205,
-        "LICENSE",
-        "Text",
-        500,
-        1_766_100_000,
-        "Software license",
-        "Mia",
-        2,
-        "Approved",
-        1_766_080_000,
-        None,
-    ));
-    root.append(&DemoItem::new(
-        4,
-        "README.md",
-        "Markdown",
-        10_000,
-        1_766_500_000,
-        "Project readme",
-        "Nick",
-        3,
-        "Published",
-        1_766_400_000,
-        None,
-    ));
-    root
-}
-
-/// Creates a `gtk::StringSorter` reading string property `prop` from `DemoItem`.
-fn string_sorter(prop: &str) -> gtk::StringSorter {
-    let expr = gtk::PropertyExpression::new(DemoItem::static_type(), gtk::Expression::NONE, prop);
-    gtk::StringSorter::new(Some(expr))
-}
-
-/// Creates a `gtk::NumericSorter` reading numeric (`u64` or `i64`) property
-/// `prop` from `DemoItem`.
-fn numeric_sorter(prop: &str) -> gtk::NumericSorter {
-    let expr = gtk::PropertyExpression::new(DemoItem::static_type(), gtk::Expression::NONE, prop);
-    gtk::NumericSorter::new(Some(expr))
-}
-
-/// Creates an ellipsized label cell widget with an explicit natural width in
-/// characters so columns start with comfortable spacing and stay resizable.
+/// Cell label with a *small* `width_chars` (4–6 at the call sites).
+/// `width_chars` floors the column width, so large values (14–26) make the
+/// sum of column minimums exceed the window and force horizontal scrolling
+/// even in `TableWidth::Expand`. `max_width_chars` caps the label's natural
+/// width to the same value: without it the column floors at the longest cell
+/// text and `expand` only distributes surplus space, so the table still
+/// overflows. Columns still grow to fill the pane; overflowing text
+/// ellipsizes instead.
 fn make_label(xalign: f32, width_chars: i32) -> gtk::Widget {
+    let clamped = width_chars.clamp(4, 8);
     gtk::Label::builder()
         .xalign(xalign)
-        .width_chars(width_chars)
+        .width_chars(clamped)
+        .max_width_chars(clamped)
         .ellipsize(gtk::pango::EllipsizeMode::End)
         .build()
         .upcast()
 }
 
-/// Returns identical column definitions for both `Tree` and `Flat` modes.
-fn demo_columns() -> Vec<ColumnSpec<DemoItem>> {
+fn string_sorter(prop: &str) -> gtk::StringSorter {
+    let expr = gtk::PropertyExpression::new(DemoItem::static_type(), gtk::Expression::NONE, prop);
+    gtk::StringSorter::new(Some(expr))
+}
+
+fn numeric_sorter(prop: &str) -> gtk::NumericSorter {
+    let expr = gtk::PropertyExpression::new(DemoItem::static_type(), gtk::Expression::NONE, prop);
+    gtk::NumericSorter::new(Some(expr))
+}
+
+fn set_status_text(status: &gtk::Label, text: &str) {
+    status.set_label(text);
+    status.set_tooltip_text(Some(text));
+}
+
+fn demo_columns(status: &gtk::Label) -> Vec<ColumnSpec<DemoItem>> {
+    let status_for_author = status.clone();
     vec![
-        // Explicit `item: &DemoItem` lets rustc infer `T` before checking method calls.
         ColumnSpec::new(
             "name",
             "Name",
-            || make_label(0.0, 20),
+            || make_label(0.0, 6),
             |w, item: &DemoItem| {
                 if let Some(label) = w.downcast_ref::<gtk::Label>() {
                     label.set_label(&item.name());
                 }
             },
-            Some(Box::new(move |item: &DemoItem| {
-                format!("Name: {}", item.name())
+            Some(Box::new(|item: &DemoItem| {
+                format!("{} (id={}, kind={})", item.name(), item.id(), item.kind())
             })),
         )
         .sorter(string_sorter("name")),
         ColumnSpec::new(
             "kind",
-            "Kind",
-            || make_label(0.0, 14),
+            "Type",
+            || make_label(0.0, 4),
             |w, item: &DemoItem| {
                 if let Some(label) = w.downcast_ref::<gtk::Label>() {
                     label.set_label(&item.kind());
                 }
             },
-            Some(Box::new(move |item: &DemoItem| {
-                format!("Kind: {}", item.kind())
-            })),
+            None,
         )
         .sorter(string_sorter("kind")),
         ColumnSpec::new(
             "size",
-            "Size (B)",
-            // Right-align (`xalign = 1.0`) numeric values for easier column scanning.
-            || make_label(1.0, 10),
+            "Size",
+            || make_label(1.0, 5),
             |w, item: &DemoItem| {
                 if let Some(label) = w.downcast_ref::<gtk::Label>() {
-                    label.set_label(&item.size().to_string());
+                    label.set_label(&format_bytes(item.size()));
                 }
             },
-            Some(Box::new(move |item: &DemoItem| {
-                format!("Size: {}", item.size())
-            })),
+            None,
         )
         .sorter(numeric_sorter("size")),
         ColumnSpec::new(
             "modified",
             "Modified",
-            || make_label(0.0, 17),
+            || make_label(0.0, 6),
             |w, item: &DemoItem| {
-                // Format for display while sorting on the raw `i64` epoch property.
                 if let Some(label) = w.downcast_ref::<gtk::Label>() {
-                    label.set_label(&format_unix_timestamp(item.modified()));
+                    label.set_label(&format_timestamp(item.modified()));
                 }
             },
-            Some(Box::new(move |item: &DemoItem| {
-                format!("Modified: {}", format_unix_timestamp(item.modified()))
-            })),
+            None,
         )
         .sorter(numeric_sorter("modified")),
         ColumnSpec::new(
             "notes",
             "Notes",
-            || make_label(0.0, 24),
+            || make_label(0.0, 6),
             |w, item: &DemoItem| {
                 if let Some(label) = w.downcast_ref::<gtk::Label>() {
                     label.set_label(&item.notes());
                 }
             },
-            Some(Box::new(move |item: &DemoItem| {
-                format!("Notes: {}", item.notes())
-            })),
+            Some(Box::new(|item: &DemoItem| item.notes())),
         )
         .default_visible(false)
         .sorter(string_sorter("notes")),
-        // New columns for scrolling demo
-        ColumnSpec::new(
+        ColumnSpec::link(
             "author",
             "Author",
-            || make_label(0.0, 14),
-            |w, item: &DemoItem| {
-                if let Some(label) = w.downcast_ref::<gtk::Label>() {
-                    label.set_label(&item.author());
-                }
+            0.0,
+            5,
+            |item: &DemoItem| item.author(),
+            move |item: &DemoItem| {
+                set_status_text(
+                    &status_for_author,
+                    &format!(
+                        "Clicked author link: {} (row id={}, item={})",
+                        item.author(),
+                        item.id(),
+                        item.name(),
+                    ),
+                );
             },
-            Some(Box::new(move |item: &DemoItem| {
-                format!("Author: {}", item.author())
+            Some(Box::new(|item: &DemoItem| {
+                format!("Open author profile: {}", item.author())
             })),
         )
         .sorter(string_sorter("author")),
         ColumnSpec::new(
             "priority",
             "Priority",
-            || make_label(0.5, 10),
+            || make_label(0.0, 4),
             |w, item: &DemoItem| {
                 if let Some(label) = w.downcast_ref::<gtk::Label>() {
-                    label.set_label(&item.priority().to_string());
+                    label.set_label(&item.priority());
                 }
             },
-            Some(Box::new(move |item: &DemoItem| {
-                format!("Priority: {}", item.priority())
-            })),
+            None,
         )
-        .sorter(gtk::NumericSorter::new(Some(gtk::PropertyExpression::new(
-            DemoItem::static_type(),
-            gtk::Expression::NONE,
-            "priority",
-        )))),
+        .sorter(string_sorter("priority")),
         ColumnSpec::new(
             "status",
             "Status",
-            || make_label(0.0, 14),
+            || make_label(0.0, 5),
             |w, item: &DemoItem| {
                 if let Some(label) = w.downcast_ref::<gtk::Label>() {
                     label.set_label(&item.status());
                 }
             },
-            Some(Box::new(move |item: &DemoItem| {
-                format!("Status: {}", item.status())
-            })),
+            None,
         )
         .sorter(string_sorter("status")),
         ColumnSpec::new(
             "last_accessed",
             "Last Accessed",
-            || make_label(0.0, 18),
+            || make_label(0.0, 6),
             |w, item: &DemoItem| {
                 if let Some(label) = w.downcast_ref::<gtk::Label>() {
-                    label.set_label(&format_unix_timestamp(item.last_accessed()));
+                    label.set_label(&format_timestamp(item.last_accessed()));
                 }
             },
-            Some(Box::new(move |item: &DemoItem| {
-                format!(
-                    "Last Accessed: {}",
-                    format_unix_timestamp(item.last_accessed())
-                )
-            })),
+            None,
         )
-        .sorter(numeric_sorter("lastaccessed")),
+        .sorter(numeric_sorter("last-accessed")),
     ]
+}
+
+fn build_demo_store() -> gio::ListStore {
+    let root = gio::ListStore::new::<DemoItem>();
+
+    let src_children = gio::ListStore::new::<DemoItem>();
+    src_children.append(&DemoItem::new(
+        101,
+        "lib.rs",
+        "Rust Source",
+        3_240,
+        1_736_100_000,
+        "Public crate exports & docs",
+        "Alice",
+        "High",
+        "Active",
+        1_736_150_000,
+        None,
+    ));
+    src_children.append(&DemoItem::new(
+        102,
+        "model.rs",
+        "Rust Source",
+        5_610,
+        1_736_110_000,
+        "Flat & Tree ListModel pipeline",
+        "Bob",
+        "High",
+        "Review",
+        1_736_155_000,
+        None,
+    ));
+    src_children.append(&DemoItem::new(
+        103,
+        "pin.rs",
+        "Rust Source",
+        4_120,
+        1_736_120_000,
+        "Slot-0 column pin enforcement",
+        "Carol",
+        "Medium",
+        "Done",
+        1_736_160_000,
+        None,
+    ));
+    src_children.append(&DemoItem::new(
+        104,
+        "picker.rs",
+        "Rust Source",
+        4_890,
+        1_736_130_000,
+        "Column visibility & ordering popover",
+        "Alice",
+        "Low",
+        "Active",
+        1_736_165_000,
+        None,
+    ));
+    src_children.append(&DemoItem::new(
+        105,
+        "widget.rs",
+        "Rust Source",
+        12_450,
+        1_736_140_000,
+        "TreeTable controller, mementos & CSS",
+        "Dave",
+        "High",
+        "Active",
+        1_736_170_000,
+        None,
+    ));
+
+    let docs_children = gio::ListStore::new::<DemoItem>();
+    docs_children.append(&DemoItem::new(
+        201,
+        "tree-table-manual.rst",
+        "reStructuredText",
+        14_200,
+        1_736_090_000,
+        "User guide & integration recipes",
+        "Eve",
+        "Medium",
+        "Done",
+        1_736_145_000,
+        None,
+    ));
+    docs_children.append(&DemoItem::new(
+        202,
+        "README.md",
+        "Markdown",
+        6_180,
+        1_736_095_000,
+        "Quick start & GTK 4 notes",
+        "Bob",
+        "Low",
+        "Done",
+        1_736_148_000,
+        None,
+    ));
+
+    root.append(&DemoItem::new(
+        1,
+        "src",
+        "Folder",
+        30_310,
+        1_736_140_000,
+        "Library implementation modules",
+        "Alice",
+        "High",
+        "Active",
+        1_736_170_000,
+        Some(src_children),
+    ));
+    root.append(&DemoItem::new(
+        2,
+        "docs",
+        "Folder",
+        20_380,
+        1_736_095_000,
+        "Reference manuals & README",
+        "Eve",
+        "Medium",
+        "Done",
+        1_736_148_000,
+        Some(docs_children),
+    ));
+    root.append(&DemoItem::new(
+        3,
+        "Cargo.toml",
+        "TOML Manifest",
+        1_120,
+        1_736_080_000,
+        "Dependencies (gtk4 v4_12, serde)",
+        "Dave",
+        "High",
+        "Done",
+        1_736_135_000,
+        None,
+    ));
+    root.append(&DemoItem::new(
+        4,
+        "CHANGELOG.md",
+        "Markdown",
+        2_840,
+        1_736_070_000,
+        "Release notes",
+        "Carol",
+        "Low",
+        "Draft",
+        1_736_125_000,
+        None,
+    ));
+
+    root
+}
+
+/// Collects every node from `root` and all nested `children` stores in pre-order
+/// so `TableMode::Flat` displays the entire tree dataset.
+fn flatten_store(root: &gio::ListStore) -> gio::ListStore {
+    fn visit(source: &gio::ListStore, out: &gio::ListStore) {
+        for pos in 0..gio::prelude::ListModelExt::n_items(source) {
+            let Some(obj) = gio::prelude::ListModelExt::item(source, pos) else {
+                continue;
+            };
+            let Some(item) = obj.downcast_ref::<DemoItem>() else {
+                continue;
+            };
+            out.append(item);
+            if let Some(children) = item.children() {
+                visit(&children, out);
+            }
+        }
+    }
+
+    let flat = gio::ListStore::new::<DemoItem>();
+    visit(root, &flat);
+    flat
 }
 
 /// Baseline layout applied when clicking the `Reset` button.
@@ -880,132 +562,159 @@ fn default_memento() -> TableMemento<String, u64> {
     }
 }
 
-/// Constructs a `TreeTable<DemoItem, String, u64>` for the selected hierarchy and selection modes.
-fn create_table(
-    tree_mode: bool,
+/// Applies a [`TableWidth`] policy. `TreeTable::set_table_width` only
+/// configures the `gtk::ColumnView` and its columns; the demo owns its
+/// `gtk::ScrolledWindow`, so the viewport sizing lives here.
+///
+/// `width_request` alone only sets a *minimum*: a `ScrolledWindow` still
+/// grows to the `ColumnView`'s natural width. `max_content_width` is what
+/// actually caps the viewport, letting the wider `ColumnView` scroll
+/// horizontally inside the fixed box.
+fn apply_width_policy(
+    table: &TreeTable<DemoItem, String, u64>,
+    scroller: &gtk::ScrolledWindow,
+    width: TableWidth,
+) {
+    table.set_table_width(width);
+    scroller.set_propagate_natural_width(false);
+    match width {
+        TableWidth::Expand => {
+            scroller.set_hexpand(true);
+            scroller.set_halign(gtk::Align::Fill);
+            scroller.set_min_content_width(-1);
+            scroller.set_max_content_width(-1);
+            scroller.set_width_request(-1);
+        }
+        TableWidth::Fixed(px) => {
+            let px = px.max(1);
+            scroller.set_hexpand(false);
+            scroller.set_halign(gtk::Align::Start);
+            scroller.set_min_content_width(px);
+            scroller.set_max_content_width(px);
+            scroller.set_width_request(px);
+        }
+    }
+}
+
+fn build_demo_table(
+    is_tree: bool,
     selection_mode: SelectionMode,
+    style: &TableStyle,
+    width: TableWidth,
+    status: &gtk::Label,
 ) -> TreeTable<DemoItem, String, u64> {
-    if tree_mode {
-        let mode = TableMode::Tree {
-            // Upcast `Option<gio::ListStore>` to `Option<gio::ListModel>` for `TreeListModel`.
-            children: Box::new(|item: &DemoItem| item.children().map(|store| store.upcast())),
-        };
-        TreeTable::with_row_id(
-            build_tree_store(),
-            mode,
-            selection_mode,
-            demo_columns(),
-            |item: &DemoItem| item.id(),
+    let tree_root = build_demo_store();
+    let (store, mode) = if is_tree {
+        (
+            tree_root,
+            TableMode::Tree {
+                children: Box::new(|item: &DemoItem| item.children().map(|s| s.upcast())),
+            },
         )
     } else {
-        TreeTable::with_row_id(
-            build_flat_store(),
-            TableMode::Flat,
-            selection_mode,
-            demo_columns(),
-            |item: &DemoItem| item.id(),
-        )
-    }
+        (flatten_store(&tree_root), TableMode::Flat)
+    };
+
+    let table = TreeTable::with_row_id(
+        store,
+        mode,
+        selection_mode,
+        demo_columns(status),
+        |item: &DemoItem| item.id(),
+    );
+    table.set_style(style);
+    table.set_table_width(width);
+    table
 }
 
-/// Human-readable label for the status bar.
-fn selection_mode_label(mode: SelectionMode) -> &'static str {
-    match mode {
-        SelectionMode::Single => "Single",
-        SelectionMode::Multi => "Multi",
-    }
-}
-
-/// Builds the main application window, toolbar controls, scroll container, and status bar.
 fn build_ui(app: &gtk::Application) {
-    // GTK runs all widget signals on the main thread, so `Rc<RefCell<_>>` provides
-    // shared mutable ownership across UI callbacks without locking overhead.
-    let active_table: Rc<RefCell<TreeTable<DemoItem, String, u64>>> =
-        Rc::new(RefCell::new(create_table(true, SelectionMode::Multi)));
     let saved_memento: Rc<RefCell<Option<TableMemento<String, u64>>>> = Rc::new(RefCell::new(None));
+    let current_style: Rc<RefCell<TableStyle>> = Rc::new(RefCell::new(TableStyle::default()));
+    let current_width: Rc<Cell<TableWidth>> = Rc::new(Cell::new(TableWidth::Expand));
+
+    let status = gtk::Label::builder()
+        .label("Ready — double-click any row (or press Enter) or click an Author link")
+        .xalign(0.0)
+        .hexpand(true)
+        .ellipsize(gtk::pango::EllipsizeMode::End)
+        .margin_start(8)
+        .margin_end(8)
+        .margin_top(4)
+        .margin_bottom(6)
+        .build();
+
+    let active_table = Rc::new(RefCell::new(build_demo_table(
+        true,
+        SelectionMode::Single,
+        &current_style.borrow(),
+        current_width.get(),
+        &status,
+    )));
 
     let scroller = gtk::ScrolledWindow::builder()
         .hexpand(true)
         .vexpand(true)
         .child(active_table.borrow().widget())
         .build();
+    // Configure the viewport for the initial policy (Expand by default).
+    apply_width_policy(&active_table.borrow(), &scroller, current_width.get());
 
-    let status = gtk::Label::builder()
-        .xalign(0.0)
-        .margin_start(8)
-        .margin_end(8)
-        .margin_top(4)
-        .margin_bottom(4)
-        .label("Ready (Tree mode, Multi selection)")
+    let mode_switch = gtk::Switch::builder()
+        .active(true)
+        .valign(gtk::Align::Center)
         .build();
+    let mode_label = gtk::Label::new(Some("Tree Mode"));
+
+    let multi_switch = gtk::Switch::builder()
+        .active(false)
+        .valign(gtk::Align::Center)
+        .build();
+    let multi_label = gtk::Label::new(Some("Multi-Select"));
 
     let columns_btn = gtk::MenuButton::builder()
         .label("Columns")
         .popover(&build_column_picker(&active_table.borrow()))
         .build();
 
-    let mode_toggle = gtk::ToggleButton::builder().label("Flat Mode").build();
-    let selection_dropdown = gtk::DropDown::from_strings(&["Multi Selection", "Single Selection"]);
-    let snapshot_btn = gtk::Button::builder().label("Snapshot").build();
-    let reset_btn = gtk::Button::builder().label("Reset").build();
-    let restore_btn = gtk::Button::builder().label("Restore").build();
+    let save_btn = gtk::Button::with_label("Save Memento");
+    let restore_btn = gtk::Button::with_label("Restore Memento");
+    let reset_btn = gtk::Button::with_label("Reset");
 
-    let font_spin = gtk::SpinButton::with_range(0.0, 32.0, 0.5);
+    let font_spin = gtk::SpinButton::with_range(0.0, 28.0, 0.5);
+    font_spin.set_digits(1);
     font_spin.set_value(0.0);
     font_spin.set_tooltip_text(Some("Font size in pt (0 = theme default)"));
 
-    let row_height_spin = gtk::SpinButton::with_range(0.0, 96.0, 2.0);
-    row_height_spin.set_value(0.0);
-    row_height_spin.set_tooltip_text(Some("Minimum row height in px (0 = default)"));
+    let row_h_spin = gtk::SpinButton::with_range(0.0, 72.0, 2.0);
+    row_h_spin.set_value(0.0);
+    row_h_spin.set_tooltip_text(Some("Minimum row height in px (0 = theme default)"));
 
-    let cell_pad_spin = gtk::SpinButton::with_range(-1.0, 24.0, 1.0);
-    cell_pad_spin.set_value(-1.0);
-    cell_pad_spin.set_tooltip_text(Some("Cell top/bottom padding in px (-1 = default)"));
+    let pad_y_spin = gtk::SpinButton::with_range(-1.0, 20.0, 1.0);
+    pad_y_spin.set_value(-1.0);
+    pad_y_spin.set_tooltip_text(Some("Cell vertical padding in px (-1 = theme default)"));
 
-    let current_style = {
-        let font_spin = font_spin.clone();
-        let row_height_spin = row_height_spin.clone();
-        let cell_pad_spin = cell_pad_spin.clone();
-        move || {
-            let font_val = font_spin.value();
-            let row_val = row_height_spin.value() as i32;
-            let pad_val = cell_pad_spin.value() as i32;
-            TableStyle {
-                font_size_pt: (font_val > 0.0).then_some(font_val),
-                row_min_height: (row_val > 0).then_some(row_val),
-                cell_vertical_padding: (pad_val >= 0).then_some(pad_val),
-            }
-        }
-    };
+    let fixed_width_check = gtk::CheckButton::with_label("Fixed Width (px):");
+    fixed_width_check.set_active(false);
 
-    // Reads the active entry from `selection_dropdown` (index 0 = Multi, index 1 = Single).
-    let current_selection_mode = {
-        let selection_dropdown = selection_dropdown.clone();
-        move || {
-            if selection_dropdown.selected() == 1 {
-                SelectionMode::Single
-            } else {
-                SelectionMode::Multi
-            }
-        }
-    };
+    let width_spin = gtk::SpinButton::with_range(240.0, 2400.0, 20.0);
+    width_spin.set_value(560.0);
+    width_spin.set_sensitive(false);
+    width_spin.set_tooltip_text(Some("Fixed table width in pixels when checked"));
 
-    // Connects `selection-changed` on `gtk::SelectionModel`, which works uniformly
-    // across both `SingleSelection` and `MultiSelection`.
-    let wire_selection = {
+    let wire_table_signals = {
         let status = status.clone();
         move |table: &TreeTable<DemoItem, String, u64>, sel_mode: SelectionMode| {
-            let table_clone = table.clone();
-            let status_clone = status.clone();
+            let table_for_sel = table.clone();
+            let status_for_sel = status.clone();
             table.selection().connect_selection_changed(move |_, _, _| {
-                let ids = table_clone.selected_row_ids();
+                let ids = table_for_sel.selected_row_ids();
                 let text = match sel_mode {
-                    SelectionMode::Single => match table_clone.selected_item() {
+                    SelectionMode::Single => match table_for_sel.selected_item() {
                         Some(item) => format!("Selected (Single): {} (id={ids:?})", item.name()),
                         None => "Selected (Single): none".to_owned(),
                     },
                     SelectionMode::Multi => {
-                        let names: Vec<String> = table_clone
+                        let names: Vec<String> = table_for_sel
                             .selected_items()
                             .into_iter()
                             .map(|item| item.name())
@@ -1021,95 +730,110 @@ fn build_ui(app: &gtk::Application) {
                         }
                     }
                 };
-                status_clone.set_label(&text);
+                set_status_text(&status_for_sel, &text);
+            });
+
+            let status_for_act = status.clone();
+            table.connect_row_activated(move |item: &DemoItem| {
+                set_status_text(
+                    &status_for_act,
+                    &format!(
+                        "Activated row (double-click / Enter): {} (id={}, kind={})",
+                        item.name(),
+                        item.id(),
+                        item.kind(),
+                    ),
+                );
             });
         }
     };
-    wire_selection(&active_table.borrow(), SelectionMode::Multi);
 
-    // Replaces the mounted `TreeTable`, rebuilds its column chooser popover, and
-    // re-binds selection updates whenever mode or selection policy changes.
+    wire_table_signals(&active_table.borrow(), SelectionMode::Single);
+
     let rebuild_table = {
         let active_table = Rc::clone(&active_table);
+        let current_style = Rc::clone(&current_style);
+        let current_width = Rc::clone(&current_width);
         let scroller = scroller.clone();
         let columns_btn = columns_btn.clone();
+        let mode_switch = mode_switch.clone();
+        let multi_switch = multi_switch.clone();
         let status = status.clone();
-        let mode_toggle = mode_toggle.clone();
-        let current_selection_mode = current_selection_mode.clone();
-        let current_style = current_style.clone();
-        let wire_selection = wire_selection.clone();
+        let wire_table_signals = wire_table_signals.clone();
         move || {
-            let use_flat = mode_toggle.is_active();
-            let sel_mode = current_selection_mode();
-            let next = create_table(!use_flat, sel_mode);
-            next.set_style(&current_style());
-            scroller.set_child(Some(next.widget()));
-            columns_btn.set_popover(Some(&build_column_picker(&next)));
-            wire_selection(&next, sel_mode);
-            *active_table.borrow_mut() = next;
-            status.set_label(&format!(
-                "{} mode ({}), {} selection",
-                if use_flat { "Flat" } else { "Tree" },
-                if use_flat {
-                    "column 0 unlocked"
-                } else {
-                    "column 0 pinned"
-                },
-                selection_mode_label(sel_mode),
-            ));
+            let memento = active_table.borrow().snapshot_memento();
+            let is_tree = mode_switch.is_active();
+            let sel_mode = if multi_switch.is_active() {
+                SelectionMode::Multi
+            } else {
+                SelectionMode::Single
+            };
+
+            let new_table = build_demo_table(
+                is_tree,
+                sel_mode,
+                &current_style.borrow(),
+                current_width.get(),
+                &status,
+            );
+            new_table.apply_memento(&memento);
+            apply_width_policy(&new_table, &scroller, current_width.get());
+            wire_table_signals(&new_table, sel_mode);
+
+            columns_btn.set_popover(Some(&build_column_picker(&new_table)));
+            scroller.set_child(Some(new_table.widget()));
+            *active_table.borrow_mut() = new_table;
+
+            set_status_text(
+                &status,
+                &format!(
+                    "Mode: {} | Selection: {:?} | Pinned column 0: {}",
+                    if is_tree { "Tree" } else { "Flat" },
+                    sel_mode,
+                    active_table.borrow().has_pinned_column()
+                ),
+            );
         }
     };
 
     {
-        let rebuild_table = rebuild_table.clone();
-        mode_toggle.connect_toggled(move |_| {
-            rebuild_table();
+        let rebuild = rebuild_table.clone();
+        mode_switch.connect_state_set(move |_, _| {
+            rebuild();
+            glib::Propagation::Proceed
         });
     }
 
     {
-        let rebuild_table = rebuild_table.clone();
-        selection_dropdown.connect_selected_notify(move |_| {
-            rebuild_table();
+        let rebuild = rebuild_table.clone();
+        multi_switch.connect_state_set(move |_, _| {
+            rebuild();
+            glib::Propagation::Proceed
         });
-    }
-
-    {
-        let active_table = Rc::clone(&active_table);
-        let current_style = current_style.clone();
-        let apply_style_now = move || {
-            active_table.borrow().set_style(&current_style());
-        };
-        let apply_font = apply_style_now.clone();
-        font_spin.connect_value_changed(move |_| apply_font());
-        let apply_row = apply_style_now.clone();
-        row_height_spin.connect_value_changed(move |_| apply_row());
-        cell_pad_spin.connect_value_changed(move |_| apply_style_now());
     }
 
     {
         let active_table = Rc::clone(&active_table);
         let saved_memento = Rc::clone(&saved_memento);
         let status = status.clone();
-        snapshot_btn.connect_clicked(move |_| {
+        save_btn.connect_clicked(move |_| {
             let memento = active_table.borrow().snapshot_memento();
-            status.set_label(&format!(
-                "Saved memento: expanded={:?}, selected={:?}, scroll=({:.0}, {:.0})",
-                memento.expanded_rows,
-                memento.selected_rows,
-                memento.hadjustment,
-                memento.vadjustment,
-            ));
+            set_status_text(
+                &status,
+                &format!(
+                    "Saved memento: order={:?}, hidden={:?}, widths={:?}, sort={:?} ({}), expanded={:?}, selected={:?}, scroll=({:.0}, {:.0})",
+                    memento.column_order,
+                    memento.hidden_columns,
+                    memento.column_widths,
+                    memento.sort_column,
+                    if memento.sort_ascending { "asc" } else { "desc" },
+                    memento.expanded_rows,
+                    memento.selected_rows,
+                    memento.hadjustment,
+                    memento.vadjustment,
+                ),
+            );
             *saved_memento.borrow_mut() = Some(memento);
-        });
-    }
-
-    {
-        let active_table = Rc::clone(&active_table);
-        let status = status.clone();
-        reset_btn.connect_clicked(move |_| {
-            active_table.borrow().apply_memento(&default_memento());
-            status.set_label("Reset columns, expansion, selection, and scroll");
         });
     }
 
@@ -1121,14 +845,17 @@ fn build_ui(app: &gtk::Application) {
             let table = active_table.borrow();
             if let Some(memento) = saved_memento.borrow().as_ref() {
                 table.apply_memento(memento);
-                status.set_label(&format!(
-                    "Restored memento (widths={:?}, expanded={:?}, selected={:?}, scroll=({:.0}, {:.0}))",
-                    memento.column_widths,
-                    memento.expanded_rows,
-                    memento.selected_rows,
-                    memento.hadjustment,
-                    memento.vadjustment,
-                ));
+                set_status_text(
+                    &status,
+                    &format!(
+                        "Restored memento (widths={:?}, expanded={:?}, selected={:?}, scroll=({:.0}, {:.0}))",
+                        memento.column_widths,
+                        memento.expanded_rows,
+                        memento.selected_rows,
+                        memento.hadjustment,
+                        memento.vadjustment,
+                    ),
+                );
             } else {
                 // Deliberately moves and hides `"name"` to verify pin enforcement in Tree mode,
                 // resizes `"name"` to 220px, expands `"src"` (`id=1`), and selects `[101, 3]`.
@@ -1149,53 +876,139 @@ fn build_ui(app: &gtk::Application) {
                     vadjustment: 40.0,
                 };
                 table.apply_memento(&tampered);
-                status.set_label("Applied tampered memento (widths=[name:220], expanded=[1], selected=[101, 3])");
+                set_status_text(
+                    &status,
+                    "Applied tampered memento (widths=[name:220], expanded=[1], selected=[101, 3])",
+                );
             }
         });
     }
 
-    let toolbar = gtk::Box::builder()
+    {
+        let active_table = Rc::clone(&active_table);
+        let status = status.clone();
+        reset_btn.connect_clicked(move |_| {
+            active_table.borrow().apply_memento(&default_memento());
+            set_status_text(
+                &status,
+                "Reset table layout, column widths, sort, expansion & selection to defaults",
+            );
+        });
+    }
+
+    let apply_style_from_controls = {
+        let active_table = Rc::clone(&active_table);
+        let current_style = Rc::clone(&current_style);
+        let font_spin = font_spin.clone();
+        let row_h_spin = row_h_spin.clone();
+        let pad_y_spin = pad_y_spin.clone();
+        move || {
+            let pt = font_spin.value();
+            let row_h = row_h_spin.value() as i32;
+            let pad_y = pad_y_spin.value() as i32;
+
+            let style = TableStyle {
+                font_size_pt: (pt > 0.0).then_some(pt),
+                row_min_height: (row_h > 0).then_some(row_h),
+                cell_vertical_padding: (pad_y >= 0).then_some(pad_y),
+            };
+            active_table.borrow().set_style(&style);
+            *current_style.borrow_mut() = style;
+        }
+    };
+
+    {
+        let apply_style = apply_style_from_controls.clone();
+        font_spin.connect_value_changed(move |_| apply_style());
+    }
+    {
+        let apply_style = apply_style_from_controls.clone();
+        row_h_spin.connect_value_changed(move |_| apply_style());
+    }
+    {
+        let apply_style = apply_style_from_controls.clone();
+        pad_y_spin.connect_value_changed(move |_| apply_style());
+    }
+
+    let apply_width_from_controls = {
+        let active_table = Rc::clone(&active_table);
+        let current_width = Rc::clone(&current_width);
+        let scroller = scroller.clone();
+        let fixed_width_check = fixed_width_check.clone();
+        let width_spin = width_spin.clone();
+        let status = status.clone();
+        move || {
+            let is_fixed = fixed_width_check.is_active();
+            width_spin.set_sensitive(is_fixed);
+            let policy = if is_fixed {
+                TableWidth::Fixed(width_spin.value() as i32)
+            } else {
+                TableWidth::Expand
+            };
+            current_width.set(policy);
+            apply_width_policy(&active_table.borrow(), &scroller, policy);
+            set_status_text(&status, &format!("Table width policy: {policy:?}"));
+        }
+    };
+
+    {
+        let apply_w = apply_width_from_controls.clone();
+        fixed_width_check.connect_toggled(move |_| apply_w());
+    }
+    {
+        let apply_w = apply_width_from_controls.clone();
+        width_spin.connect_value_changed(move |_| apply_w());
+    }
+
+    let primary_bar = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
-        .spacing(6)
-        .margin_top(6)
-        .margin_bottom(6)
+        .spacing(8)
         .margin_start(8)
         .margin_end(8)
+        .margin_top(6)
+        .margin_bottom(2)
         .build();
-    toolbar.append(&mode_toggle);
-    toolbar.append(&selection_dropdown);
-    toolbar.append(&columns_btn);
-    toolbar.append(&snapshot_btn);
-    toolbar.append(&reset_btn);
-    toolbar.append(&restore_btn);
+
+    primary_bar.append(&mode_label);
+    primary_bar.append(&mode_switch);
+    primary_bar.append(&multi_label);
+    primary_bar.append(&multi_switch);
+    primary_bar.append(&columns_btn);
+    primary_bar.append(&save_btn);
+    primary_bar.append(&restore_btn);
+    primary_bar.append(&reset_btn);
 
     let style_bar = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
-        .spacing(6)
-        .margin_bottom(6)
+        .spacing(8)
         .margin_start(8)
         .margin_end(8)
+        .margin_top(2)
+        .margin_bottom(6)
         .build();
+
     style_bar.append(&gtk::Label::new(Some("Font (pt):")));
     style_bar.append(&font_spin);
-    style_bar.append(&gtk::Label::new(Some("Row height (px):")));
-    style_bar.append(&row_height_spin);
-    style_bar.append(&gtk::Label::new(Some("Cell pad (px):")));
-    style_bar.append(&cell_pad_spin);
+    style_bar.append(&gtk::Label::new(Some("Row Height (px):")));
+    style_bar.append(&row_h_spin);
+    style_bar.append(&gtk::Label::new(Some("Cell Pad Y (px):")));
+    style_bar.append(&pad_y_spin);
+    style_bar.append(&fixed_width_check);
+    style_bar.append(&width_spin);
 
     let root_box = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .build();
-    root_box.append(&toolbar);
+    root_box.append(&primary_bar);
     root_box.append(&style_bar);
     root_box.append(&scroller);
     root_box.append(&status);
 
     let window = gtk::ApplicationWindow::builder()
         .application(app)
-        .title("tree-table demo")
-        .default_width(860)
-        .default_height(460)
+        .title("tree-table — GTK 4 Demo")
+        .default_width(980)
+        .default_height(560)
         .child(&root_box)
         .build();
 
@@ -1206,6 +1019,7 @@ fn main() -> glib::ExitCode {
     let app = gtk::Application::builder()
         .application_id("org.example.TreeTableDemo")
         .build();
+
     app.connect_activate(build_ui);
     app.run()
 }

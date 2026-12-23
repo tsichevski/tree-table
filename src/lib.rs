@@ -35,6 +35,6 @@ pub use picker::build_column_picker;
 pub use pin::PinnedColumn;
 pub use spec::{
     BindCellFn, ChildrenFn, ColumnId, ColumnSpec, MakeCellFn, RowId, RowIdFn, SelectionMode,
-    TableConfig, TableMemento, TableMode, TableStyle,
+    TableConfig, TableMemento, TableMode, TableStyle, TableWidth,
 };
 pub use widget::{ColumnEntry, NormalizedLayout, TreeTable, normalize_layout, render_table_css};

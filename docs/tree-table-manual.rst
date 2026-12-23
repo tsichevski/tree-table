@@ -112,9 +112,11 @@ Each ``ColumnSpec::new`` call takes:
    use tree_table::ColumnSpec;
 
    fn make_label(xalign: f32, width_chars: i32) -> gtk::Widget {
+       let clamped = width_chars.clamp(4, 8);
        gtk::Label::builder()
            .xalign(xalign)
-           .width_chars(width_chars)
+           .width_chars(clamped)
+           .max_width_chars(clamped)
            .ellipsize(gtk::pango::EllipsizeMode::End)
            .build()
            .upcast()
@@ -259,6 +261,59 @@ and captures the complete user view state:
 expands saved branches top-down before selecting ``selected_rows``, and defers
 ``hadjustment`` / ``vadjustment`` restoration by one main-loop idle tick so
 ``gtk::ListView`` finishes measuring rows before clamping scroll bounds.
+
+Table Width: ``TableWidth`` and ``set_table_width``
+----------------------------------------------------
+
+``TreeTable::set_table_width`` configures only the underlying
+``gtk::ColumnView`` and its columns; it never touches a parent
+``gtk::ScrolledWindow``. The caller owns the scroller and must size it to
+match, otherwise the viewport keeps the ``ColumnView``'s natural width and
+stretches across the pane.
+
+- ``TableWidth::Expand`` (default): ``hexpand = true``, ``halign = Fill``,
+  ``width_request = -1`` on the view, and ``expand = true`` on every column
+  without an explicit user-resized ``fixed_width``. Columns share the pane
+  width and shrink (ellipsizing cell text) instead of overflowing.
+- ``TableWidth::Fixed(px)``: ``hexpand = false``, ``halign = Start``,
+  ``width_request = px`` on the view, and each column's configured
+  ``ColumnSpec::expand`` flag is restored.
+
+Cell ``gtk::Label`` minimums matter: ``width_chars`` floors a column's
+width, so keep it small (``4..=8``; ``ColumnSpec::link`` clamps to this
+range) or the sum of column minimums exceeds the window and forces
+horizontal scrolling even in ``Expand`` mode. ``width_chars`` alone is not
+enough — a column's natural width still follows the longest cell text, and
+``expand`` only distributes surplus space. Set ``max_width_chars`` to the
+same clamped value so the label's natural width is capped and columns can
+shrink to fit the pane (overflowing text ellipsizes instead).
+
+.. code-block:: rust
+
+   // Caller-owned scroller: cap the viewport with min/max_content_width.
+   // width_request alone only sets a minimum, so without max_content_width
+   // the scroller still grows to the ColumnView's natural width.
+   fn apply_width_policy(table: &TreeTable<...>, scroller: &gtk::ScrolledWindow, width: TableWidth) {
+       table.set_table_width(width);
+       scroller.set_propagate_natural_width(false);
+       match width {
+           TableWidth::Expand => {
+               scroller.set_hexpand(true);
+               scroller.set_halign(gtk::Align::Fill);
+               scroller.set_min_content_width(-1);
+               scroller.set_max_content_width(-1);
+               scroller.set_width_request(-1);
+           }
+           TableWidth::Fixed(px) => {
+               let px = px.max(1);
+               scroller.set_hexpand(false);
+               scroller.set_halign(gtk::Align::Start);
+               scroller.set_min_content_width(px);
+               scroller.set_max_content_width(px);
+               scroller.set_width_request(px);
+           }
+       }
+   }
 
 Per-Instance Styling with ``TableStyle``
 ----------------------------------------
