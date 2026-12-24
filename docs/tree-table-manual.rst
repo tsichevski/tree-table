@@ -292,11 +292,15 @@ stretches across the pane.
 Cell ``gtk::Label`` minimums matter: ``width_chars`` floors a column's
 width, so keep it small (``4..=8``; ``ColumnSpec::link`` clamps to this
 range) or the sum of column minimums exceeds the window and forces
-horizontal scrolling even in ``Expand`` mode. ``width_chars`` alone is not
-enough — a column's natural width still follows the longest cell text, and
-``expand`` only distributes surplus space. Set ``max_width_chars`` to the
-same clamped value so the label's natural width is capped and columns can
-shrink to fit the pane (overflowing text ellipsizes instead).
+horizontal scrolling even in ``Expand`` mode. For ordinary cell labels,
+``width_chars`` alone is not enough — a column's natural width still follows
+the longest cell text, and ``expand`` only distributes surplus space. Set
+``max_width_chars`` to the same clamped value so the label's natural width is
+capped and columns can shrink to fit the pane (overflowing text ellipsizes
+instead). ``ColumnSpec::link`` is different: its label leaves
+``max_width_chars`` unset so the natural width follows the link text — a wide
+column shows the full link text while a narrow column uses ``width_chars`` as
+its minimum and ellipsizes the overflow.
 
 .. code-block:: rust
 

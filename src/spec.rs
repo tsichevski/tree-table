@@ -123,19 +123,15 @@ glib::wrapper! {
 
 impl LinkCell {
     fn new(xalign: f32, width_chars: i32) -> Self {
-        // `width_chars` is a *minimum* width: a large value floors the column
-        // width and prevents `GtkColumnView` from shrinking the column to fit
-        // a narrow pane under `TableWidth::Expand`. Clamp it to a small range
-        // and cap `max_width_chars` to the same value: without the cap the
-        // column's natural width follows the longest cell text and `expand`
-        // only distributes surplus space, so the column still overflows a
-        // narrow pane. With both bounds set, overflowing text ellipsizes
-        // instead of forcing horizontal scroll.
+        // `width_chars` floors the label's minimum width so a narrow column
+        // can still shrink instead of forcing horizontal scrolling under
+        // `TableWidth::Expand`. Leave `max_width_chars` unset: the natural
+        // width follows the current text, so widening the column reveals the
+        // full link text while a too-narrow column ellipsizes it.
         let clamped = width_chars.clamp(4, 8);
         let label = gtk::Label::builder()
             .xalign(xalign)
             .width_chars(clamped)
-            .max_width_chars(clamped)
             .ellipsize(gtk::pango::EllipsizeMode::End)
             .build();
         let btn: Self = glib::Object::builder()
@@ -223,8 +219,10 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId> ColumnSpec<T, Id> {
     /// the row normally.
     ///
     /// `width_chars` is the label's *minimum* width and is clamped to
-    /// `4..=8` so the column can shrink to fit a narrow pane under
-    /// [`TableWidth::Expand`] instead of forcing horizontal scrolling.
+    /// `4..=8` so the link can shrink in a narrow pane under
+    /// [`TableWidth::Expand`]. The label's natural width follows the current
+    /// text, so widening the column shows the full link text and narrowing it
+    /// ellipsizes the overflow.
     pub fn link(
         id: impl Into<Id>,
         title: impl Into<String>,

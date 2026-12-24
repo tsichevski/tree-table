@@ -642,18 +642,22 @@ fn test_expand_no_horizontal_overflow_with_capped_labels() {
     win.close();
 }
 
-fn test_link_cell_caps_max_width_chars() {
+fn test_link_cell_grows_with_column_and_ellipsizes_when_narrow() {
     let root = gio::ListStore::new::<TestNode>();
-    root.append(&TestNode::with_id(7, "target_item", None));
-    let specs: Vec<ColumnSpec<TestNode>> = vec![ColumnSpec::link(
-        "link",
-        "Link",
-        0.0,
-        12,
-        |node: &TestNode| node.name(),
-        |_| {},
-        None,
-    )];
+    root.append(&TestNode::with_id(7, "target_item_with_a_long_name", None));
+    let specs: Vec<ColumnSpec<TestNode>> = vec![
+        ColumnSpec::link(
+            "link",
+            "Link",
+            0.0,
+            12,
+            |node: &TestNode| node.name(),
+            |_| {},
+            None,
+        )
+        .initial_width(40),
+        make_col("extra", "Extra", true).initial_width(400),
+    ];
     let table = TreeTable::with_row_id(
         root,
         TableMode::Flat,
@@ -661,7 +665,11 @@ fn test_link_cell_caps_max_width_chars() {
         specs,
         |node: &TestNode| node.id(),
     );
-    let win = gtk::Window::builder().child(table.widget()).build();
+    let win = gtk::Window::builder()
+        .default_width(600)
+        .default_height(200)
+        .child(table.widget())
+        .build();
     win.present();
     drain_idle();
 
@@ -685,9 +693,24 @@ fn test_link_cell_caps_max_width_chars() {
         .child()
         .and_downcast::<gtk::Label>()
         .expect("LinkCell child label");
-    // Input 12 must be clamped to the 4..=8 shrinkable range.
-    assert_eq!(label.max_width_chars(), 8);
+    // Input 12 must be clamped to the 4..=8 minimum-width range, but natural
+    // width must not be capped there or a wide column could never show the
+    // full text.
     assert_eq!(label.width_chars(), 8);
+    assert_eq!(label.max_width_chars(), -1);
+    assert!(
+        label.layout().is_ellipsized(),
+        "narrow column should ellipsize long link text"
+    );
+
+    table.columns()[0].column.set_fixed_width(400);
+    assert!(
+        wait_until(
+            || !label.layout().is_ellipsized(),
+            std::time::Duration::from_secs(2)
+        ),
+        "widening the column should reveal the full link text"
+    );
     win.close();
 }
 
@@ -850,6 +873,6 @@ fn main() {
     test_table_width_expand_and_fixed();
     test_initial_widths_and_memento_roundtrip();
     test_expand_no_horizontal_overflow_with_capped_labels();
-    test_link_cell_caps_max_width_chars();
+    test_link_cell_grows_with_column_and_ellipsizes_when_narrow();
     println!("gtk_widget integration tests passed");
 }
