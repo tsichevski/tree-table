@@ -2,6 +2,18 @@
 
 A unified, configurable table and tree-table widget for Rust and GTK 4 (`gtk4 = "0.11"`, `v4_12+`, Rust `edition = "2024"`).
 
+![TreeTable demo in Tree Mode](docs/images/demo-tree.png)
+
+*Demo in Tree Mode: expandable rows, sorted headers, hyperlink cells, selection, and live incremental search.*
+
+![TreeTable demo in Flat Mode](docs/images/demo-flat.png)
+
+*Demo in Flat Mode: the same column definitions render the hierarchy as a flat, sortable list.*
+
+![Column picker popover](docs/images/demo-picker.png)
+
+*Built-in column chooser (`build_column_picker`) for toggling visibility and reordering columns.*
+
 ## Why This Crate Exists
 
 GTK 4 deprecated `GtkTreeView` and `GtkTreeStore` in version 4.10 in favor of list-model-based widgets (`gio::ListModel` + `gtk::ColumnView`). Building a reusable table that supports both flat lists and expandable hierarchies requires wiring several GTK objects in a strict sequence:
@@ -98,7 +110,9 @@ active and clearing search reveals the full model again.
 tree-table/
 ├── Cargo.toml
 ├── README.md
-├── tree-table-manual.rst
+├── docs/
+│   ├── images/        # README and manual screenshots
+│   └── tree-table-manual.rst
 ├── src/
 │   ├── lib.rs         # Public exports and architecture overview
 │   ├── spec.rs        # TableMode, SelectionMode, ColumnSpec, TableStyle, TableMemento

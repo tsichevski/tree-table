@@ -8,6 +8,18 @@ It wraps ``gtk::ColumnView`` so the same column definitions can render either a
 flat table (``TableMode::Flat``) or an expandable hierarchy
 (``TableMode::Tree``).
 
+.. image:: images/demo-tree.png
+   :alt: Demo application in Tree Mode with an expanded row, sorted headers, and hyperlink cells
+   :width: 100%
+
+.. image:: images/demo-flat.png
+   :alt: Demo application in Flat Mode showing the same rows as a flat sortable list
+   :width: 100%
+
+.. image:: images/demo-picker.png
+   :alt: Built-in column chooser popover showing visibility toggles and column ordering buttons
+   :width: 100%
+
 Dependencies & Setup
 --------------------
 
