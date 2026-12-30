@@ -48,6 +48,13 @@ impl<T: Clone + Eq + Hash + Debug + 'static> RowId for T {}
 /// Return `Some(child_model)` for branch nodes and `None` for leaf nodes.
 pub type ChildrenFn<T> = Box<dyn Fn(&T) -> Option<gio::ListModel> + 'static>;
 
+/// Fast predicate indicating whether `item` can have child rows.
+pub type HasChildrenFn<T> = Box<dyn Fn(&T) -> bool>;
+
+/// Chunk loader for [`TableMode::LazyFlat`]: given `(offset, limit)`,
+/// returns up to `limit` items starting at `offset`.
+pub type LoadChunkFn<T> = Box<dyn Fn(u32, u32) -> Vec<T>>;
+
 /// Closure allocating an unbound cell widget once per recycled row slot.
 pub type MakeCellFn = Box<dyn Fn() -> gtk::Widget + 'static>;
 
@@ -63,14 +70,41 @@ pub type RowIdFn<T, R> = Box<dyn Fn(&T) -> R + 'static>;
 
 /// Selects whether rows are displayed flat or as an expandable hierarchy.
 pub enum TableMode<T: glib::object::IsA<glib::Object>> {
-    /// Single-level table where every column (including index `0`) can be
-    /// reordered and hidden freely.
+    /// Eager flat table backed by a standard `gio::ListModel`.
     Flat,
-    /// Hierarchical tree table where column `0` hosts `gtk::TreeExpander` and
-    /// stays pinned at index `0`.
+    /// Virtual/paged flat table: reports `total_items` upfront and loads
+    /// chunks of `chunk_size` on demand as the user scrolls, retaining at
+    /// most `max_cached_chunks` pages in memory.
+    LazyFlat {
+        /// Total number of virtual rows reported to GTK.
+        total_items: u32,
+        /// Number of rows loaded per page when paging on demand.
+        chunk_size: u32,
+        /// Maximum number of pages retained in the in-memory cache.
+        max_cached_chunks: usize,
+        /// Loader invoked with `(offset, limit)` to fetch a page of rows.
+        load_chunk: LoadChunkFn<T>,
+    },
+    /// Eagerly traversed tree where `children` supplies child models
+    /// directly.
     Tree {
         /// Callback returning children for branch nodes (`None` for leaves).
         children: ChildrenFn<T>,
+    },
+    /// On-demand tree: child items are materialized only when a branch is
+    /// expanded and dropped when the branch collapses.
+    ///
+    /// Pair with [`crate::TreeTable::with_row_id`] so nested branch
+    /// expansion state is preserved across collapse and re-expand cycles.
+    LazyTree {
+        /// Fast predicate indicating whether `item` can be expanded.
+        has_children: HasChildrenFn<T>,
+        /// Materializes child items when the user expands `item`.
+        load_children: ChildrenFn<T>,
+        /// Optional child traversal used *only* while live search is
+        /// active so collapsed branches can be matched and revealed.
+        /// When `None`, live search scans only currently loaded nodes.
+        search_children: Option<ChildrenFn<T>>,
     },
 }
 
