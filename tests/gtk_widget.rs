@@ -1769,8 +1769,11 @@ fn test_context_menu_shift_f10_targets_focused_row() {
 }
 
 /// Re-executes this test binary under a fresh Xvfb server when `xvfb-run` is
-/// available. The environment marker prevents infinite recursion; if Xvfb is
-/// not installed but a real `DISPLAY` exists, tests continue on that display.
+/// available. The environment marker prevents infinite recursion. The child
+/// is forced onto the X11 backend (`GDK_BACKEND=x11`, `WAYLAND_DISPLAY`
+/// removed) so it really runs in the virtual display even on Wayland hosts;
+/// if Xvfb is not installed but a real `DISPLAY` or `WAYLAND_DISPLAY` exists,
+/// tests continue on that display.
 fn run_on_virtual_display() {
     const WRAPPED_ENV: &str = "TREE_TABLE_TEST_IN_XVFB";
     if std::env::var_os(WRAPPED_ENV).is_some() {
@@ -1782,20 +1785,25 @@ fn run_on_virtual_display() {
     };
     let result = std::process::Command::new("xvfb-run")
         .arg("-a")
+        .arg("--")
         .arg(exe)
         .args(std::env::args_os().skip(1))
         .env(WRAPPED_ENV, "1")
+        .env("GDK_BACKEND", "x11")
+        .env_remove("WAYLAND_DISPLAY")
         .status();
 
     match result {
         Ok(status) => std::process::exit(status.code().unwrap_or(1)),
         Err(err) => {
-            if std::env::var_os("DISPLAY").is_none() {
+            if std::env::var_os("DISPLAY").is_none()
+                && std::env::var_os("WAYLAND_DISPLAY").is_none()
+            {
                 panic!(
                     "GTK integration tests need a virtual display, but xvfb-run could not be started ({err}); install Xvfb or set DISPLAY"
                 );
             }
-            eprintln!("warning: xvfb-run could not be started ({err}); using existing DISPLAY");
+            eprintln!("warning: xvfb-run could not be started ({err}); using existing display");
         }
     }
 }

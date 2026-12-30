@@ -154,4 +154,4 @@ gtk4-tree-table/
 ├── examples/
 │   └── demo.rs        # Interactive Flat/Tree demo with mementos, tooltips, and style controls
 └── tests/
-    └── gtk_widget.rs  # Headless GTK 4 integration tests (run under xvfb-run)
+    └── gtk_widget.rs  # Headless GTK 4 integration tests (self-wraps under xvfb-run, X11 backend)

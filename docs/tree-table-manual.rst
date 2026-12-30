@@ -557,8 +557,11 @@ Testing
    # Pure-Rust unit tests (layout normalization, CSS rendering, search helpers)
    cargo test --lib
 
-   # Headless GTK 4 integration tests (automatically re-executed under
-   # ``xvfb-run -a`` when available)
+   # Headless GTK 4 integration tests. The test binary re-executes itself
+   # under ``xvfb-run -a`` when available, forcing the X11 backend and
+   # dropping ``WAYLAND_DISPLAY`` so it really runs in the virtual display
+   # (even on Wayland hosts); only when Xvfb is unavailable does it fall
+   # back to an existing ``DISPLAY`` or ``WAYLAND_DISPLAY``.
    cargo test --test gtk_widget
 
    # Or force the virtual-display wrapper explicitly:
