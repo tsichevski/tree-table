@@ -1,4 +1,4 @@
-//! Interactive GTK 4 demo application showcasing `tree-table`.
+//! Interactive GTK 4 demo application showcasing `gtk4-tree-table`.
 //!
 //! Run with:
 //! ```bash
@@ -10,7 +10,7 @@ use std::rc::Rc;
 use std::sync::OnceLock;
 
 use gtk::{gio, glib, prelude::*, subclass::prelude::*};
-use tree_table::{
+use gtk4_tree_table::{
     ColumnSpec, SelectionMode, TableMemento, TableMode, TableStyle, TableWidth, TreeTable,
     build_column_picker,
 };
@@ -1137,7 +1137,7 @@ fn build_ui(app: &gtk::Application) {
 
     let window = gtk::ApplicationWindow::builder()
         .application(app)
-        .title("tree-table — GTK 4 Demo")
+        .title("gtk4-tree-table — GTK 4 Demo")
         .default_width(980)
         .default_height(560)
         .child(&root_box)

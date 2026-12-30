@@ -10,7 +10,7 @@
 //! `gtk::SignalListItemFactory`, and `gtk::TreeExpander` together in a strict
 //! order.
 //!
-//! `tree-table` encapsulates that pipeline behind a small declarative API:
+//! `gtk4-tree-table` encapsulates that pipeline behind a small declarative API:
 //!
 //! - [`spec`]: [`TableMode`], [`SelectionMode`], [`ColumnId`], [`RowId`],
 //!   [`ColumnSpec`], [`TableStyle`], [`TableMemento`], and [`TableConfig`].

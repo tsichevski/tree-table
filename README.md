@@ -1,4 +1,4 @@
-# `tree-table`
+# `gtk4-tree-table`
 
 A unified, configurable table and tree-table widget for Rust and GTK 4 (`gtk4 = "0.11"`, `v4_12+`, Rust `edition = "2024"`).
 
@@ -24,7 +24,7 @@ GTK 4 deprecated `GtkTreeView` and `GtkTreeStore` in version 4.10 in favor of li
 4. **`gtk::SelectionModel`**: Wraps the sorted model in either `gtk::SingleSelection` or `gtk::MultiSelection`.
 5. **`gtk::SignalListItemFactory` + `gtk::TreeExpander`**: Recycles row widgets (`setup` -> `bind` -> `unbind`), mounting `gtk::TreeExpander` only on column `0` in `Tree` mode.
 
-`tree-table` encapsulates that pipeline behind a single declarative API so callers write column definitions once and switch between flat and tree modes cleanly.
+`gtk4-tree-table` encapsulates that pipeline behind a single declarative API so callers write column definitions once and switch between flat and tree modes cleanly.
 
 ## Features
 
@@ -52,7 +52,7 @@ with `default_visible(false)` still participates in matching.
 
 ```rust
 use gtk::prelude::*;
-use tree_table::{ColumnSpec, TreeTable};
+use gtk4_tree_table::{ColumnSpec, TreeTable};
 
 let columns = vec![
     ColumnSpec::new(
@@ -94,7 +94,7 @@ Composite cells can exclude a label or whole subtree from highlighting with
 `ignore_search_highlight(&widget)` (for example, count or SKU-prefix labels):
 
 ```rust
-use tree_table::ignore_search_highlight;
+use gtk4_tree_table::ignore_search_highlight;
 
 let badge = gtk::Label::new(Some("x2"));
 ignore_search_highlight(badge.upcast_ref());
@@ -107,7 +107,7 @@ active and clearing search reveals the full model again.
 ## Project Layout
 
 ```text
-tree-table/
+gtk4-tree-table/
 ├── Cargo.toml
 ├── README.md
 ├── docs/

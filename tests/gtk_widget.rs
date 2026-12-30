@@ -1,4 +1,4 @@
-//! Headless GTK integration tests for `tree-table`.
+//! Headless GTK integration tests for `gtk4-tree-table`.
 //!
 //! GTK 4 requires main-thread initialization (`gtk::init()`) and rejects
 //! initializing GTK on multiple parallel test threads. Put GTK widget tests in
@@ -26,9 +26,9 @@ use std::cell::{Cell, RefCell};
 use std::sync::OnceLock;
 
 use gtk::{gio, glib, prelude::*, subclass::prelude::*};
-use tree_table::model::{bind_model, extract_item};
-use tree_table::pin::PinnedColumn;
-use tree_table::{
+use gtk4_tree_table::model::{bind_model, extract_item};
+use gtk4_tree_table::pin::PinnedColumn;
+use gtk4_tree_table::{
     ColumnSpec, RowId, SelectionMode, TableConfig, TableMemento, TableMode, TreeTable,
     ignore_search_highlight,
 };
@@ -796,7 +796,7 @@ fn test_link_cell_grows_with_column_and_ellipsizes_when_narrow() {
 }
 
 fn test_table_width_expand_and_fixed() {
-    use tree_table::TableWidth;
+    use gtk4_tree_table::TableWidth;
 
     let root = gio::ListStore::new::<TestNode>();
     root.append(&TestNode::new("alpha", None));

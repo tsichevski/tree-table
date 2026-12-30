@@ -1,8 +1,8 @@
-=====================
-tree-table User Guide
-=====================
+==========================
+gtk4-tree-table User Guide
+==========================
 
-``tree-table`` provides a unified, configurable table and tree-table widget for
+``gtk4-tree-table`` provides a unified, configurable table and tree-table widget for
 ``gtk4-rs`` (``gtk4 = "0.11"``, feature ``v4_12`` or newer, Rust 2024 edition).
 It wraps ``gtk::ColumnView`` so the same column definitions can render either a
 flat table (``TableMode::Flat``) or an expandable hierarchy
@@ -121,7 +121,7 @@ Each ``ColumnSpec::new`` call takes:
 
    use gtk4 as gtk;
    use gtk::prelude::*;
-   use tree_table::ColumnSpec;
+   use gtk4_tree_table::ColumnSpec;
 
    fn make_label(xalign: f32, width_chars: i32) -> gtk::Widget {
        let clamped = width_chars.clamp(4, 8);
@@ -201,7 +201,7 @@ Three constructors cover progressively richer setups:
 
    use gtk4 as gtk;
    use gtk::{gio, prelude::*};
-   use tree_table::{SelectionMode, TableMode, TreeTable};
+   use gtk4_tree_table::{SelectionMode, TableMode, TreeTable};
 
    let table: TreeTable<NodeItem, String, u64> = TreeTable::with_row_id(
        root_store,
@@ -266,7 +266,7 @@ and captures the complete user view state:
    let json = serde_json::to_string_pretty(&memento)?;
 
    // Later, restore into a freshly populated table:
-   let restored: tree_table::TableMemento<String, u64> = serde_json::from_str(&json)?;
+   let restored: gtk4_tree_table::TableMemento<String, u64> = serde_json::from_str(&json)?;
    table.apply_memento(&restored);
 
 ``apply_memento`` reconciles unknown or missing column IDs safely via
@@ -347,7 +347,7 @@ Interactive Column Resizing
 Interactive resizing is provided by GTK: dragging a column header's right
 border sets that column's ``fixed_width``. What happens to the *other*
 columns depends entirely on how the columns were configured, so
-``tree-table`` uses a single predictable model:
+``gtk4-tree-table`` uses a single predictable model:
 
 1. **Every column gets an ``initial_width`` baseline.** ``ColumnSpec::initial_width(px)``
    applies ``fixed_width = px`` at construction. A baseline is not a lock:
@@ -399,7 +399,7 @@ row for that column; the column may still display a different label.
 
 .. code-block:: rust
 
-   use tree_table::ColumnSpec;
+   use gtk4_tree_table::ColumnSpec;
 
    let name_column = ColumnSpec::new(
        "name",
@@ -467,7 +467,7 @@ with ``ignore_search_highlight``:
 
 .. code-block:: rust
 
-   use tree_table::ignore_search_highlight;
+   use gtk4_tree_table::ignore_search_highlight;
 
    ignore_search_highlight(prefix_label.upcast_ref());
    // Or mark a container to exclude every descendant label:
@@ -487,7 +487,7 @@ provider automatically when the ``TreeTable`` is dropped:
 
 .. code-block:: rust
 
-   use tree_table::TableStyle;
+   use gtk4_tree_table::TableStyle;
 
    table.set_style(&TableStyle {
        font_size_pt: Some(11.0),
@@ -508,7 +508,7 @@ toggle visibility and reorder columns interactively:
 
    let columns_button = gtk::MenuButton::builder()
        .label("Columns")
-       .popover(&tree_table::build_column_picker(&table))
+       .popover(&gtk4_tree_table::build_column_picker(&table))
        .build();
 
 Testing
