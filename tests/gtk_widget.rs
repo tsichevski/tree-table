@@ -1768,6 +1768,285 @@ fn test_context_menu_shift_f10_targets_focused_row() {
     win.close();
 }
 
+fn make_tree_table() -> (gio::ListStore, TreeTable<TestNode, String, u64>) {
+    let children = gio::ListStore::new::<TestNode>();
+    children.append(&TestNode::with_id(10, "child_a", None));
+    children.append(&TestNode::with_id(11, "child_b", None));
+    let root = gio::ListStore::new::<TestNode>();
+    root.append(&TestNode::with_id(1, "branch", Some(children)));
+    root.append(&TestNode::with_id(2, "leaf_root", None));
+    let specs = vec![make_col("name", "Name", false)];
+    let table = TreeTable::with_row_id(
+        root.clone(),
+        TableMode::Tree {
+            children: Box::new(|node: &TestNode| node.children().map(|store| store.upcast())),
+        },
+        SelectionMode::Single,
+        specs,
+        |node: &TestNode| node.id(),
+    );
+    (root, table)
+}
+
+fn test_toggle_row_id_expanded_branch_and_leaf() {
+    let (_root, table) = make_tree_table();
+    assert!(!table.is_row_id_expanded(&1));
+    assert_eq!(table.toggle_row_id_expanded(&1), Some(true));
+    assert!(table.is_row_id_expanded(&1));
+    assert_eq!(table.expanded_row_ids(), vec![1]);
+    assert_eq!(table.toggle_row_id_expanded(&1), Some(false));
+    assert!(!table.is_row_id_expanded(&1));
+    assert!(table.expanded_row_ids().is_empty());
+    // Leaves are not expandable: no state change, `None` reported.
+    assert_eq!(table.toggle_row_id_expanded(&2), None);
+    assert!(!table.is_row_id_expanded(&2));
+    assert_eq!(table.toggle_row_id_expanded(&999), None);
+}
+
+fn test_toggle_row_id_expanded_flat_returns_none() {
+    let (_root, table) = make_ctx_table(&["alpha", "beta"], SelectionMode::Single);
+    assert_eq!(table.toggle_row_id_expanded(&1), None);
+    assert!(!table.is_row_id_expanded(&1));
+}
+
+#[allow(deprecated)]
+fn test_keyboard_right_left_tree_navigation() {
+    let (_root, table) = make_tree_table();
+    let win = gtk::Window::builder().child(table.widget()).build();
+    win.present();
+    drain_idle();
+    // Right on a collapsed branch expands it.
+    table.selection().select_item(0, true);
+    drain_idle();
+    emit_key_pressed(
+        table.widget(),
+        gtk::gdk::Key::Right,
+        gtk::gdk::ModifierType::empty(),
+    );
+    drain_idle();
+    assert!(
+        table.is_row_id_expanded(&1),
+        "Right should expand a collapsed branch"
+    );
+    // Left on a collapsed child row moves selection to its parent.
+    table.selection().select_item(1, true);
+    drain_idle();
+    emit_key_pressed(
+        table.widget(),
+        gtk::gdk::Key::Left,
+        gtk::gdk::ModifierType::empty(),
+    );
+    drain_idle();
+    assert_eq!(
+        table.selected_row_ids(),
+        vec![1],
+        "Left on a child should select its parent"
+    );
+    // Left on an expanded branch collapses it.
+    emit_key_pressed(
+        table.widget(),
+        gtk::gdk::Key::Left,
+        gtk::gdk::ModifierType::empty(),
+    );
+    drain_idle();
+    assert!(
+        !table.is_row_id_expanded(&1),
+        "Left should collapse an expanded branch"
+    );
+    win.close();
+}
+
+fn test_keyboard_escape_clears_search() {
+    let (_root, table) = make_ctx_table(&["alpha", "beta"], SelectionMode::Single);
+    let win = gtk::Window::builder().child(table.widget()).build();
+    win.present();
+    drain_idle();
+    table.set_search("alpha");
+    drain_idle();
+    assert_eq!(table.search_query(), "alpha");
+    emit_key_pressed(
+        table.widget(),
+        gtk::gdk::Key::Escape,
+        gtk::gdk::ModifierType::empty(),
+    );
+    drain_idle();
+    assert_eq!(table.search_query(), "", "Escape should clear the search");
+    win.close();
+}
+
+#[allow(deprecated)]
+fn test_context_menu_toggle_expand_action() {
+    let (_root, table) = make_tree_table();
+    let table_for_ctx = table.clone();
+    table.connect_context_menu(move |target: ContextMenuTarget<'_, TestNode, String>| {
+        let id = target.item.map(|node| node.id());
+        let menu = gio::Menu::new();
+        menu.append_item(&gio::MenuItem::new(
+            Some("Expand/Collapse"),
+            Some("ctx.toggle_expand"),
+        ));
+        let action = gio::SimpleAction::new("toggle_expand", None::<&glib::VariantTy>);
+        let table_action = table_for_ctx.clone();
+        action.connect_activate(move |_, _| {
+            if let Some(id) = id {
+                table_action.toggle_row_id_expanded(&id);
+            }
+        });
+        let group = gio::SimpleActionGroup::new();
+        group.add_action(&action);
+        Some(ContextMenu::with_actions(menu.upcast(), group.upcast()))
+    });
+    let win = gtk::Window::builder().child(table.widget()).build();
+    win.present();
+    drain_idle();
+    table.selection().select_item(0, true);
+    drain_idle();
+    emit_key_pressed(
+        table.widget(),
+        gtk::gdk::Key::F10,
+        gtk::gdk::ModifierType::SHIFT_MASK,
+    );
+    drain_idle();
+    assert!(
+        table
+            .widget()
+            .activate_action("ctx.toggle_expand", None::<&glib::Variant>)
+            .is_ok()
+    );
+    drain_idle();
+    assert!(
+        table.is_row_id_expanded(&1),
+        "context-menu action should expand the branch"
+    );
+    assert_eq!(table.expanded_row_ids(), vec![1]);
+    assert!(
+        table
+            .widget()
+            .activate_action("ctx.toggle_expand", None::<&glib::Variant>)
+            .is_ok()
+    );
+    drain_idle();
+    assert!(
+        !table.is_row_id_expanded(&1),
+        "second activation should collapse the branch"
+    );
+    win.close();
+}
+
+fn find_model_buttons(widget: &gtk::Widget, out: &mut Vec<gtk::Widget>) {
+    // GtkModelButton is not exposed by gtk-rs; match by GType name.
+    if widget.type_().name() == "GtkModelButton" {
+        out.push(widget.clone());
+    }
+    let mut child = widget.first_child();
+    while let Some(c) = child {
+        find_model_buttons(&c, out);
+        child = c.next_sibling();
+    }
+}
+
+fn test_context_menu_toggle_expand_via_model_button() {
+    // Click the popover's internal GtkModelButton, as a real mouse click does
+    // (not activate_action on the view/popover).
+    let (_root, table) = make_tree_table();
+    let table_for_ctx = table.clone();
+    table.connect_context_menu(move |target: ContextMenuTarget<'_, TestNode, String>| {
+        let id = target.item.map(|node| node.id());
+        let menu = gio::Menu::new();
+        menu.append_item(&gio::MenuItem::new(
+            Some("Expand/Collapse"),
+            Some("ctx.toggle_expand"),
+        ));
+        let action = gio::SimpleAction::new("toggle_expand", None::<&glib::VariantTy>);
+        let table_action = table_for_ctx.clone();
+        action.connect_activate(move |_, _| {
+            if let Some(id) = id {
+                table_action.toggle_row_id_expanded(&id);
+            }
+        });
+        let group = gio::SimpleActionGroup::new();
+        group.add_action(&action);
+        Some(ContextMenu::with_actions(menu.upcast(), group.upcast()))
+    });
+    let win = gtk::Window::builder().child(table.widget()).build();
+    win.present();
+    drain_idle();
+    table.selection().select_item(0, true);
+    drain_idle();
+    emit_key_pressed(
+        table.widget(),
+        gtk::gdk::Key::F10,
+        gtk::gdk::ModifierType::SHIFT_MASK,
+    );
+    drain_idle();
+    let popover = table
+        .active_context_popover()
+        .expect("Shift+F10 should present a context popover");
+    let mut buttons = Vec::new();
+    find_model_buttons(popover.upcast_ref(), &mut buttons);
+    assert_eq!(buttons.len(), 1, "popover should contain one ModelButton");
+    let _: () = buttons[0].emit_by_name("clicked", &[]);
+    drain_idle();
+    assert!(
+        table.is_row_id_expanded(&1),
+        "clicking the ModelButton should expand the branch"
+    );
+    assert_eq!(table.expanded_row_ids(), vec![1]);
+    win.close();
+}
+
+fn test_context_menu_toggle_expand_via_popover() {
+    // Activating through the PopoverMenu itself, as a real menu click does,
+    // rather than directly on the ColumnView.
+    let (_root, table) = make_tree_table();
+    let table_for_ctx = table.clone();
+    table.connect_context_menu(move |target: ContextMenuTarget<'_, TestNode, String>| {
+        let id = target.item.map(|node| node.id());
+        let menu = gio::Menu::new();
+        menu.append_item(&gio::MenuItem::new(
+            Some("Expand/Collapse"),
+            Some("ctx.toggle_expand"),
+        ));
+        let action = gio::SimpleAction::new("toggle_expand", None::<&glib::VariantTy>);
+        let table_action = table_for_ctx.clone();
+        action.connect_activate(move |_, _| {
+            if let Some(id) = id {
+                table_action.toggle_row_id_expanded(&id);
+            }
+        });
+        let group = gio::SimpleActionGroup::new();
+        group.add_action(&action);
+        Some(ContextMenu::with_actions(menu.upcast(), group.upcast()))
+    });
+    let win = gtk::Window::builder().child(table.widget()).build();
+    win.present();
+    drain_idle();
+    table.selection().select_item(0, true);
+    drain_idle();
+    emit_key_pressed(
+        table.widget(),
+        gtk::gdk::Key::F10,
+        gtk::gdk::ModifierType::SHIFT_MASK,
+    );
+    drain_idle();
+    let popover = table
+        .active_context_popover()
+        .expect("Shift+F10 should present a context popover");
+    assert!(
+        popover
+            .activate_action("ctx.toggle_expand", None::<&glib::Variant>)
+            .is_ok(),
+        "activating the menu action through the popover should succeed"
+    );
+    drain_idle();
+    assert!(
+        table.is_row_id_expanded(&1),
+        "menu click through the popover should expand the branch"
+    );
+    assert_eq!(table.expanded_row_ids(), vec![1]);
+    win.close();
+}
+
 /// Re-executes this test binary under a fresh Xvfb server when `xvfb-run` is
 /// available. The environment marker prevents infinite recursion. The child
 /// is forced onto the X11 backend (`GDK_BACKEND=x11`, `WAYLAND_DISPLAY`
@@ -1833,5 +2112,12 @@ fn main() {
     test_context_menu_right_click_selects_and_reports_target();
     test_context_menu_right_click_empty_space_reports_none();
     test_context_menu_shift_f10_targets_focused_row();
+    test_toggle_row_id_expanded_branch_and_leaf();
+    test_toggle_row_id_expanded_flat_returns_none();
+    test_keyboard_right_left_tree_navigation();
+    test_keyboard_escape_clears_search();
+    test_context_menu_toggle_expand_action();
+    test_context_menu_toggle_expand_via_popover();
+    test_context_menu_toggle_expand_via_model_button();
     println!("gtk_widget integration tests passed");
 }

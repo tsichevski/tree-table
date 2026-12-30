@@ -4,7 +4,7 @@ Task Specification: Row & Cell Context Menus (``v0.2.0``)
 
 :Crate: ``gtk4-tree-table``
 :Target Version: ``0.2.0``
-:Status: Planned
+:Status: Implemented
 
 .. contents:: Table of Contents
    :depth: 2

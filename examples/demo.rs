@@ -788,7 +788,7 @@ fn build_ui(app: &gtk::Application) {
 
     let wire_table_signals = {
         let status = status.clone();
-        move |table: &TreeTable<DemoItem, String, u64>, sel_mode: SelectionMode| {
+        move |table: &TreeTable<DemoItem, String, u64>, sel_mode: SelectionMode, is_tree: bool| {
             let table_for_sel = table.clone();
             let status_for_sel = status.clone();
             table.selection().connect_selection_changed(move |_, _, _| {
@@ -819,6 +819,9 @@ fn build_ui(app: &gtk::Application) {
             });
 
             let status_for_ctx = status.clone();
+            // The handler must outlive this call, so capture an owned
+            // handle (TreeTable is an Rc-backed handle) rather than `table`.
+            let table_for_ctx = table.clone();
             table.connect_context_menu(move |target: ContextMenuTarget<'_, DemoItem, String>| {
                 let Some(item) = target.item else {
                     let menu = gio::Menu::new();
@@ -829,6 +832,20 @@ fn build_ui(app: &gtk::Application) {
                 let id = item.id();
                 let column = target.column_id.cloned().unwrap_or_else(|| "?".to_owned());
                 let actions = gio::SimpleActionGroup::new();
+                // Expand/Collapse only applies to branches in tree mode;
+                // flat-mode rows retain children() but cannot be expanded.
+                let is_branch = is_tree && item.children().is_some();
+                let expanded = is_branch && table_for_ctx.is_row_id_expanded(&id);
+                let toggle_expand =
+                    gio::SimpleAction::new("toggle_expand", None::<&glib::VariantTy>);
+                toggle_expand.set_enabled(is_branch);
+                {
+                    let table_for_toggle = table_for_ctx.clone();
+                    toggle_expand.connect_activate(move |_, _| {
+                        table_for_toggle.toggle_row_id_expanded(&id);
+                    });
+                }
+                actions.add_action(&toggle_expand);
                 let inspect = gio::SimpleAction::new("inspect", None::<&glib::VariantTy>);
                 {
                     let status = status_for_ctx.clone();
@@ -857,8 +874,12 @@ fn build_ui(app: &gtk::Application) {
                     Some("ctx.copy-name"),
                 ));
                 menu.append_item(&gio::MenuItem::new(
-                    Some("Expand/Collapse Branch"),
-                    None::<&str>,
+                    Some(if expanded {
+                        "Collapse Branch"
+                    } else {
+                        "Expand Branch"
+                    }),
+                    Some("ctx.toggle_expand"),
                 ));
                 Some(ContextMenu::with_actions(menu.upcast(), actions.upcast()))
             });
@@ -878,7 +899,7 @@ fn build_ui(app: &gtk::Application) {
         }
     };
 
-    wire_table_signals(&active_table.borrow(), SelectionMode::Single);
+    wire_table_signals(&active_table.borrow(), SelectionMode::Single, true);
 
     let apply_search = {
         let active_table = Rc::clone(&active_table);
@@ -940,7 +961,7 @@ fn build_ui(app: &gtk::Application) {
             new_table.set_search(&search_entry.text());
             update_search_summary(&search_status, &new_table);
             apply_width_policy(&new_table, &scroller, current_width.get());
-            wire_table_signals(&new_table, sel_mode);
+            wire_table_signals(&new_table, sel_mode, is_tree);
 
             columns_btn.set_popover(Some(&build_column_picker(&new_table)));
             scroller.set_child(Some(new_table.widget()));

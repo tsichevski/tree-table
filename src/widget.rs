@@ -251,21 +251,50 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> TreeTableInner<
     ) {
         self.dismiss_active_popover();
         let popover = gtk::PopoverMenu::from_model(Some(&menu.model));
-        if let Some(actions) = menu.actions {
-            self.view.insert_action_group("ctx", Some(&actions));
+        match menu.actions {
+            Some(actions) => {
+                // Register the group on both the view and the popover:
+                // `GtkPopoverMenu` activates detailed actions against
+                // itself, so a group installed only on the view may not
+                // be found at all.
+                self.view.insert_action_group("ctx", Some(&actions));
+                popover.insert_action_group("ctx", Some(&actions));
+            }
+            // A menu without actions replaces any previous one; do not
+            // leave the previous menu's actions reachable under "ctx".
+            None => self
+                .view
+                .insert_action_group("ctx", None::<&gio::ActionGroup>),
         }
         popover.set_parent(&self.view);
         popover.set_pointing_to(Some(&rect));
         popover.connect_closed(move |popover| {
-            popover.unparent();
+            // Do NOT unparent here: unparenting severs the widget's
+            // action-muxer chain, so a click on a ModelButton whose
+            // `closed` already fired (focus-out) would find no action.
+            // The popover is unparented when replaced or dismissed.
             if let Some(inner) = weak.upgrade() {
-                inner
-                    .view
-                    .insert_action_group("ctx", None::<&gio::ActionGroup>);
                 let mut slot = inner.active_popover.borrow_mut();
                 if slot.as_ref() == Some(popover) {
                     *slot = None;
                 }
+                // Do NOT clear the "ctx" group here: `closed` can fire
+                // (via popdown) before the chosen item's detailed action
+                // is activated, and clearing the group synchronously made
+                // every menu click a silent no-op. Defer the cleanup
+                // until after any pending activation has run, and skip
+                // it if a replacement menu has since been presented.
+                drop(slot);
+                let weak = weak.clone();
+                glib::idle_add_local_once(move || {
+                    if let Some(inner) = weak.upgrade()
+                        && inner.active_popover.borrow().is_none()
+                    {
+                        inner
+                            .view
+                            .insert_action_group("ctx", None::<&gio::ActionGroup>);
+                    }
+                });
             }
         });
         *self.active_popover.borrow_mut() = Some(popover.clone());
@@ -470,9 +499,90 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> TreeTableInner<
         self.invoke_context_menu(&obj, column_id, rect, weak);
     }
 
-    /// Handles a `Menu` / `Shift+F10` key press, presenting a context menu
-    /// for the focused (or selected) row. Returns
-    /// `glib::Propagation::Stop` when a popover was presented.
+    /// Position of the focused row, falling back to the first selected
+    /// position (lowest set bit of the selection bitset).
+    fn focused_or_selected_position(&self) -> Option<u32> {
+        if let Some(focus) = self.view.focus_child()
+            && let Some(item) = self.bound_item_in_chain(&focus)
+            && let Some(pos) = self.position_of_item(&item)
+        {
+            return Some(pos);
+        }
+        gtk::BitsetIter::init_first(&self.selection.selection()).map(|(_, pos)| pos)
+    }
+
+    /// `gtk::TreeListRow` at `pos` in the selection model, if any.
+    fn tree_list_row_at(&self, pos: u32) -> Option<gtk::TreeListRow> {
+        let obj =
+            gio::prelude::ListModelExt::item(self.selection.upcast_ref::<gio::ListModel>(), pos)?;
+        obj.downcast::<gtk::TreeListRow>().ok()
+    }
+
+    /// Inner equivalent of [`TreeTable::clear_search`], restoring the
+    /// pre-search expansion snapshot for tree mode.
+    fn clear_search_inner(&self) {
+        if self.search.is_empty() {
+            return;
+        }
+        self.search.replace_query(SearchQuery::default());
+        self.search.set_match_count(0);
+        self.search.notify_filters();
+        if self.is_tree
+            && let Some(snapshot) = self.search_snapshot.borrow_mut().take()
+        {
+            self.restore_expansion_inner(snapshot);
+        }
+        self.search.refresh_cells();
+    }
+
+    fn restore_expansion_inner(&self, snapshot: ExpansionSnapshot<R>) {
+        let list = self.selection.upcast_ref::<gio::ListModel>();
+        let n = gio::prelude::ListModelExt::n_items(list);
+        let wanted_row = |row: &gtk::TreeListRow| -> bool {
+            match &snapshot {
+                ExpansionSnapshot::RowIds(ids) => {
+                    let Some(extract_id) = self.row_id.as_ref() else {
+                        return false;
+                    };
+                    row.item()
+                        .and_downcast::<T>()
+                        .is_some_and(|item| ids.iter().any(|id| *id == extract_id(&item)))
+                }
+                ExpansionSnapshot::Objects(items) => row
+                    .item()
+                    .is_some_and(|item| items.iter().any(|i| i.as_ptr() == item.as_ptr())),
+            }
+        };
+        // Collapse unwanted expansions backwards so parent collapses do
+        // not shift earlier indices.
+        let mut pos = n;
+        while pos > 0 {
+            pos -= 1;
+            if let Some(row) = self.tree_list_row_at(pos)
+                && row.is_expanded()
+                && !wanted_row(&row)
+            {
+                row.set_expanded(false);
+            }
+        }
+        // Expand wanted branches top-down so nested subtrees open cleanly.
+        let mut idx = 0;
+        while idx < gio::prelude::ListModelExt::n_items(list) {
+            if let Some(row) = self.tree_list_row_at(idx)
+                && row.is_expandable()
+                && !row.is_expanded()
+                && wanted_row(&row)
+            {
+                row.set_expanded(true);
+            }
+            idx += 1;
+        }
+    }
+
+    /// Handles a `Menu` / `Shift+F10` key press (presenting a context menu
+    /// for the focused or selected row), tree navigation keys in tree mode
+    /// (`Right`/`Left`), and `Escape` (clearing an active search). Returns
+    /// `glib::Propagation::Stop` when the key was consumed.
     #[allow(deprecated)]
     fn on_context_key(
         &self,
@@ -480,6 +590,44 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> TreeTableInner<
         state: gtk::gdk::ModifierType,
         weak: std::rc::Weak<TreeTableInner<T, Id, R>>,
     ) -> glib::Propagation {
+        if key == gtk::gdk::Key::Right || key == gtk::gdk::Key::Left {
+            if !self.is_tree {
+                return glib::Propagation::Proceed;
+            }
+            let Some(pos) = self.focused_or_selected_position() else {
+                return glib::Propagation::Proceed;
+            };
+            let Some(row) = self.tree_list_row_at(pos) else {
+                return glib::Propagation::Proceed;
+            };
+            if key == gtk::gdk::Key::Right {
+                if row.is_expandable() && !row.is_expanded() {
+                    row.set_expanded(true);
+                    return glib::Propagation::Stop;
+                }
+            } else if row.is_expandable() && row.is_expanded() {
+                row.set_expanded(false);
+                return glib::Propagation::Stop;
+            } else if let Some(parent) = row.parent()
+                && let Some(parent_item) = parent.item()
+                && let Some(parent_pos) = (0..gio::prelude::ListModelExt::n_items(
+                    self.selection.upcast_ref::<gio::ListModel>(),
+                ))
+                    .find(|&pos| {
+                        self.tree_list_row_at(pos)
+                            .and_then(|candidate| candidate.item())
+                            .is_some_and(|item| item.as_ptr() == parent_item.as_ptr())
+                    })
+            {
+                self.selection.select_item(parent_pos, true);
+                return glib::Propagation::Stop;
+            }
+            return glib::Propagation::Proceed;
+        }
+        if key == gtk::gdk::Key::Escape && !self.search.is_empty() {
+            self.clear_search_inner();
+            return glib::Propagation::Stop;
+        }
         let is_context_key = key == gtk::gdk::Key::Menu
             || (key == gtk::gdk::Key::F10 && state.contains(gtk::gdk::ModifierType::SHIFT_MASK));
         if !is_context_key {
@@ -784,6 +932,11 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> TreeTable<T, Id
     /// Returns the underlying `gtk::ColumnView`.
     pub fn widget(&self) -> &gtk::ColumnView {
         &self.inner.view
+    }
+
+    /// Returns the currently presented context-menu popover, if one is open.
+    pub fn active_context_popover(&self) -> Option<gtk::PopoverMenu> {
+        self.inner.active_popover.borrow().clone()
     }
 
     /// Returns the active `gtk::SelectionModel` (`SingleSelection` or `MultiSelection`).
@@ -1210,6 +1363,109 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> TreeTable<T, Id
     ///
     /// Returns an empty `Vec` in `Flat` mode or when no `row_id` extractor was
     /// configured via [`Self::with_row_id`].
+    /// Expands the branch at visible row index `pos` in tree mode.
+    ///
+    /// Returns `true` only when `pos` referred to an expandable
+    /// [`gtk::TreeListRow`] that was collapsed and is now expanded.
+    /// Returns `false` in flat mode, for leaf rows, out-of-range indices,
+    /// or when the row was already expanded.
+    pub fn expand_row(&self, pos: u32) -> bool {
+        if !self.inner.is_tree {
+            return false;
+        }
+        let Some(row) = self.inner.tree_list_row_at(pos) else {
+            return false;
+        };
+        if row.is_expandable() && !row.is_expanded() {
+            row.set_expanded(true);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Collapses the branch at visible row index `pos` in tree mode.
+    ///
+    /// Returns `true` only when `pos` referred to an expanded
+    /// [`gtk::TreeListRow`] that is now collapsed; `false` otherwise
+    /// (flat mode, leaf rows, already collapsed, out of range).
+    pub fn collapse_row(&self, pos: u32) -> bool {
+        if !self.inner.is_tree {
+            return false;
+        }
+        let Some(row) = self.inner.tree_list_row_at(pos) else {
+            return false;
+        };
+        if row.is_expandable() && row.is_expanded() {
+            row.set_expanded(false);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Toggles the expansion state of the branch at visible row index
+    /// `pos` in tree mode.
+    ///
+    /// Returns `Some(true)` if the row is now expanded, `Some(false)` if it
+    /// is now collapsed, or `None` if `pos` is not an expandable branch
+    /// row (or the table is in flat mode).
+    pub fn toggle_row_expanded(&self, pos: u32) -> Option<bool> {
+        if !self.inner.is_tree {
+            return None;
+        }
+        let row = self.inner.tree_list_row_at(pos)?;
+        if !row.is_expandable() {
+            return None;
+        }
+        let expanded = !row.is_expanded();
+        row.set_expanded(expanded);
+        Some(expanded)
+    }
+
+    /// Toggles the expansion state of the branch whose domain ID is `id`.
+    ///
+    /// Requires a row-ID extractor configured via [`Self::with_row_id`].
+    /// Returns `Some(new_expanded_state)` when the row was found and is
+    /// expandable, or `None` otherwise.
+    pub fn toggle_row_id_expanded(&self, id: &R) -> Option<bool> {
+        let extract_id = self.inner.row_id.as_ref()?;
+        let list = self.inner.selection.upcast_ref::<gio::ListModel>();
+        for pos in 0..gio::prelude::ListModelExt::n_items(list) {
+            let Some(obj) = gio::prelude::ListModelExt::item(list, pos) else {
+                continue;
+            };
+            let (Some(_row), Some(item)) = extract_row::<T>(&obj) else {
+                continue;
+            };
+            if &extract_id(&item) == id {
+                return self.toggle_row_expanded(pos);
+            }
+        }
+        None
+    }
+
+    /// Returns `true` if the branch with domain ID `id` is currently
+    /// expanded in tree mode.
+    pub fn is_row_id_expanded(&self, id: &R) -> bool {
+        let Some(extract_id) = self.inner.row_id.as_ref() else {
+            return false;
+        };
+        let list = self.inner.selection.upcast_ref::<gio::ListModel>();
+        for pos in 0..gio::prelude::ListModelExt::n_items(list) {
+            let Some(obj) = gio::prelude::ListModelExt::item(list, pos) else {
+                continue;
+            };
+            let (Some(row), Some(item)) = extract_row::<T>(&obj) else {
+                continue;
+            };
+            if &extract_id(&item) == id {
+                return row.is_expandable() && row.is_expanded();
+            }
+        }
+        false
+    }
+
     pub fn expanded_row_ids(&self) -> Vec<R> {
         let Some(extract_id) = self.inner.row_id.as_ref() else {
             return Vec::new();
