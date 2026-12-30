@@ -11,8 +11,8 @@ use std::sync::OnceLock;
 
 use gtk::{gio, glib, prelude::*, subclass::prelude::*};
 use gtk4_tree_table::{
-    ColumnSpec, SelectionMode, TableMemento, TableMode, TableStyle, TableWidth, TreeTable,
-    build_column_picker,
+    ColumnSpec, ContextMenu, ContextMenuTarget, SelectionMode, TableMemento, TableMode, TableStyle,
+    TableWidth, TreeTable, build_column_picker,
 };
 
 mod imp {
@@ -816,6 +816,51 @@ fn build_ui(app: &gtk::Application) {
                     }
                 };
                 set_status_text(&status_for_sel, &text);
+            });
+
+            let status_for_ctx = status.clone();
+            table.connect_context_menu(move |target: ContextMenuTarget<'_, DemoItem, String>| {
+                let Some(item) = target.item else {
+                    let menu = gio::Menu::new();
+                    menu.append(Some("No row under pointer"), None::<&str>);
+                    return Some(ContextMenu::new(menu.upcast()));
+                };
+                let name = item.name();
+                let id = item.id();
+                let column = target.column_id.cloned().unwrap_or_else(|| "?".to_owned());
+                let actions = gio::SimpleActionGroup::new();
+                let inspect = gio::SimpleAction::new("inspect", None::<&glib::VariantTy>);
+                {
+                    let status = status_for_ctx.clone();
+                    let name = name.clone();
+                    inspect.connect_activate(move |_, _| {
+                        set_status_text(&status, &format!("Context action Inspect Item: {name}"));
+                    });
+                }
+                actions.add_action(&inspect);
+                let copy_name = gio::SimpleAction::new("copy-name", None::<&glib::VariantTy>);
+                {
+                    let status = status_for_ctx.clone();
+                    let name = name.clone();
+                    copy_name.connect_activate(move |_, _| {
+                        set_status_text(&status, &format!("Context action Copy Name: {name}"));
+                    });
+                }
+                actions.add_action(&copy_name);
+                let menu = gio::Menu::new();
+                menu.append_item(&gio::MenuItem::new(
+                    Some(&format!("Inspect Item: {name} (id={id}, column={column})")),
+                    Some("ctx.inspect"),
+                ));
+                menu.append_item(&gio::MenuItem::new(
+                    Some(&format!("Copy Name: {name}")),
+                    Some("ctx.copy-name"),
+                ));
+                menu.append_item(&gio::MenuItem::new(
+                    Some("Expand/Collapse Branch"),
+                    None::<&str>,
+                ));
+                Some(ContextMenu::with_actions(menu.upcast(), actions.upcast()))
             });
 
             let status_for_act = status.clone();

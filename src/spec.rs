@@ -390,3 +390,82 @@ pub struct TableMemento<Id: ColumnId = String, R: RowId = ()> {
 
 /// Backward-compatible alias for layout-only mementos without domain row IDs.
 pub type TableConfig<Id = String> = TableMemento<Id, ()>;
+
+/// Describes what a context menu was invoked on.
+///
+/// Passed to the callback registered with
+/// [`crate::TreeTable::connect_context_menu`]. Both fields are borrowed from
+/// state owned by the widget for the duration of the callback only; handlers
+/// that need the values later must clone them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextMenuTarget<'a, T, Id> {
+    /// The row item under the pointer (or the focused / selected row when
+    /// triggered via keyboard), unwrapped from `gtk::TreeListRow` in
+    /// [`crate::spec::TableMode::Tree`].
+    ///
+    /// `None` when the user clicks on empty space below the last row.
+    pub item: Option<&'a T>,
+    /// The identifier of the column under the pointer, if resolvable.
+    /// `None` when triggered via keyboard or on empty space.
+    pub column_id: Option<&'a Id>,
+}
+
+/// Menu specification returned by a context-menu callback.
+///
+/// Rendered by a `gtk::PopoverMenu` anchored at the pointer (or focused row
+/// bounds for keyboard triggers). `actions`, when present, is inserted on the
+/// `gtk::ColumnView` under the `"ctx"` action prefix while the popover is
+/// open, and removed again when it closes.
+pub struct ContextMenu {
+    /// Declarative GIO menu model rendered by `gtk::PopoverMenu`.
+    pub model: gio::MenuModel,
+    /// Optional action group inserted under the `"ctx"` prefix.
+    pub actions: Option<gio::ActionGroup>,
+}
+
+impl ContextMenu {
+    /// Creates a context menu from a menu model, with no action group.
+    pub fn new(model: gio::MenuModel) -> Self {
+        Self {
+            model,
+            actions: None,
+        }
+    }
+
+    /// Creates a context menu from a menu model and an action group.
+    pub fn with_actions(model: gio::MenuModel, actions: gio::ActionGroup) -> Self {
+        Self {
+            model,
+            actions: Some(actions),
+        }
+    }
+}
+
+impl From<gio::MenuModel> for ContextMenu {
+    fn from(model: gio::MenuModel) -> Self {
+        Self {
+            model,
+            actions: None,
+        }
+    }
+}
+
+impl From<gio::Menu> for ContextMenu {
+    fn from(model: gio::Menu) -> Self {
+        Self {
+            model: model.upcast(),
+            actions: None,
+        }
+    }
+}
+
+impl<M: glib::object::IsA<gio::MenuModel>, A: glib::object::IsA<gio::ActionGroup>> From<(M, A)>
+    for ContextMenu
+{
+    fn from((model, actions): (M, A)) -> Self {
+        Self {
+            model: model.upcast(),
+            actions: Some(actions.upcast()),
+        }
+    }
+}

@@ -23,14 +23,15 @@
 //! ```
 
 use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 use std::sync::OnceLock;
 
 use gtk::{gio, glib, prelude::*, subclass::prelude::*};
 use gtk4_tree_table::model::{bind_model, extract_item};
 use gtk4_tree_table::pin::PinnedColumn;
 use gtk4_tree_table::{
-    ColumnSpec, RowId, SelectionMode, TableConfig, TableMemento, TableMode, TreeTable,
-    ignore_search_highlight,
+    ColumnSpec, ContextMenu, ContextMenuTarget, RowId, SelectionMode, TableConfig, TableMemento,
+    TableMode, TreeTable, ignore_search_highlight,
 };
 
 mod imp {
@@ -1555,6 +1556,218 @@ fn test_search_with_memento_apply_and_snapshot() {
     assert_eq!(table.search_query(), "");
 }
 
+unsafe extern "C" {
+    fn g_signal_emit_by_name(
+        instance: *mut std::ffi::c_void,
+        detailed_signal: *const std::ffi::c_char,
+        ...
+    );
+    fn g_signal_lookup(
+        detailed_signal: *const std::ffi::c_char,
+        itype: gtk::glib::ffi::GType,
+    ) -> u32;
+    fn g_signal_emitv(
+        instance_and_params: *const gtk::glib::gobject_ffi::GValue,
+        signal_id: u32,
+        detail: u32,
+        return_value: *mut gtk::glib::gobject_ffi::GValue,
+    );
+}
+
+fn emit_secondary_press(view: &gtk::ColumnView, x: f64, y: f64) {
+    let controllers = view.observe_controllers();
+    for i in 0..controllers.n_items() {
+        if let Some(gesture) = controllers
+            .item(i)
+            .and_then(|o| o.downcast::<gtk::GestureClick>().ok())
+            .filter(|g| g.button() == gtk::gdk::BUTTON_SECONDARY)
+        {
+            unsafe {
+                g_signal_emit_by_name(
+                    gesture.as_ptr() as *mut std::ffi::c_void,
+                    c"pressed".as_ptr(),
+                    1_i32,
+                    x,
+                    y,
+                );
+            }
+            return;
+        }
+    }
+    panic!("secondary-click gesture not attached to view");
+}
+
+fn emit_key_pressed(view: &gtk::ColumnView, key: gtk::gdk::Key, state: gtk::gdk::ModifierType) {
+    let controllers = view.observe_controllers();
+    // The table's context-menu key controller is the Capture-phase one;
+    // ColumnView's own key controllers use the Bubble phase.
+    let mut target = None;
+    for i in 0..controllers.n_items() {
+        if let Some(key_ctrl) = controllers
+            .item(i)
+            .and_then(|o| o.downcast::<gtk::EventControllerKey>().ok())
+            .filter(|c| c.propagation_phase() == gtk::PropagationPhase::Capture)
+        {
+            target = Some(key_ctrl);
+        }
+    }
+    let key_ctrl = target.expect("key controller not attached to view");
+    // `g_signal_emit_by_name` segfaults for this signal (its varargs
+    // marshalling mishandles the boolean return), so emit via GValues.
+    unsafe {
+        let sig_id = g_signal_lookup(
+            c"key-pressed".as_ptr(),
+            gtk::glib::gobject_ffi::g_type_from_name(c"GtkEventControllerKey".as_ptr()),
+        );
+        let vals = [
+            gtk::glib::Value::from(key_ctrl.clone()),
+            gtk::glib::Value::from(key.to_value().get::<u32>().unwrap()),
+            gtk::glib::Value::from(0_u32),
+            gtk::glib::Value::from(state.bits()),
+        ];
+        let ret = gtk::glib::Value::from(false);
+        g_signal_emitv(
+            vals.as_ptr() as *const gtk::glib::gobject_ffi::GValue,
+            sig_id,
+            0,
+            ret.as_ptr(),
+        );
+    }
+}
+
+fn make_ctx_table(
+    names: &[&str],
+    sel_mode: SelectionMode,
+) -> (gio::ListStore, TreeTable<TestNode, String, u64>) {
+    let root = gio::ListStore::new::<TestNode>();
+    for (i, name) in names.iter().enumerate() {
+        root.append(&TestNode::with_id((i + 1) as u64, name, None));
+    }
+    let specs = vec![
+        make_col("name", "Name", false),
+        make_col("extra", "Extra", false),
+    ];
+    let table = TreeTable::with_row_id(
+        root.clone(),
+        TableMode::Flat,
+        sel_mode,
+        specs,
+        |node: &TestNode| node.id(),
+    );
+    (root, table)
+}
+
+#[allow(deprecated)]
+fn test_context_menu_right_click_selects_and_reports_target() {
+    let (_root, table) = make_ctx_table(&["alpha", "beta", "gamma"], SelectionMode::Single);
+    #[allow(clippy::type_complexity)]
+    let seen: Rc<RefCell<Vec<(Option<String>, Option<String>)>>> =
+        Rc::new(RefCell::new(Vec::new()));
+    let seen2 = Rc::clone(&seen);
+    table.connect_context_menu(move |target: ContextMenuTarget<'_, TestNode, String>| {
+        seen2
+            .borrow_mut()
+            .push((target.item.map(|n| n.name()), target.column_id.cloned()));
+        let menu = gio::Menu::new();
+        menu.append_item(&gio::MenuItem::new(Some("Action"), None::<&str>));
+        Some(ContextMenu::new(menu.upcast()))
+    });
+
+    // Mount so rows are realized, then right-click the second row.
+    let win = gtk::Window::builder().child(table.widget()).build();
+    win.present();
+    drain_idle();
+    let y = table.widget().allocated_height().min(200) as f64 * 0.5;
+    emit_secondary_press(table.widget(), 10.0, y);
+    drain_idle();
+
+    assert_eq!(
+        seen.borrow().len(),
+        1,
+        "context menu handler should run once"
+    );
+    assert!(
+        seen.borrow()[0].0.is_some(),
+        "right-click on a row reports its item"
+    );
+    assert!(
+        seen.borrow()[0].1.is_some(),
+        "right-click on a row reports its column"
+    );
+    assert_eq!(
+        table.selection().selection().size(),
+        1,
+        "right-clicking an unselected row selects it exclusively"
+    );
+    win.close();
+}
+
+#[allow(deprecated)]
+fn test_context_menu_right_click_empty_space_reports_none() {
+    let (_root, table) = make_ctx_table(&["only"], SelectionMode::Single);
+    let seen: Rc<RefCell<Vec<(bool, bool)>>> = Rc::new(RefCell::new(Vec::new()));
+    let seen2 = Rc::clone(&seen);
+    table.connect_context_menu(move |target: ContextMenuTarget<'_, TestNode, String>| {
+        seen2
+            .borrow_mut()
+            .push((target.item.is_some(), target.column_id.is_some()));
+        let menu = gio::Menu::new();
+        menu.append_item(&gio::MenuItem::new(Some("Action"), None::<&str>));
+        Some(ContextMenu::new(menu.upcast()))
+    });
+    let win = gtk::Window::builder()
+        .default_width(400)
+        .default_height(400)
+        .child(table.widget())
+        .build();
+    win.present();
+    drain_idle();
+    // Click far below the single row, on empty space.
+    emit_secondary_press(
+        table.widget(),
+        10.0,
+        table.widget().allocated_height() as f64 - 5.0,
+    );
+    drain_idle();
+    assert_eq!(
+        seen.borrow().as_slice(),
+        &[(false, false)],
+        "clicking empty space reports (None, None)"
+    );
+    win.close();
+}
+
+#[allow(deprecated)]
+fn test_context_menu_shift_f10_targets_focused_row() {
+    let (_root, table) = make_ctx_table(&["one", "two"], SelectionMode::Single);
+    let seen: Rc<RefCell<Vec<Option<String>>>> = Rc::new(RefCell::new(Vec::new()));
+    let seen2 = Rc::clone(&seen);
+    table.connect_context_menu(move |target: ContextMenuTarget<'_, TestNode, String>| {
+        seen2.borrow_mut().push(target.item.map(|n| n.name()));
+        let menu = gio::Menu::new();
+        menu.append_item(&gio::MenuItem::new(Some("Action"), None::<&str>));
+        Some(ContextMenu::new(menu.upcast()))
+    });
+    let win = gtk::Window::builder().child(table.widget()).build();
+    win.present();
+    drain_idle();
+    // Select the second row, then ask for its context menu via Shift+F10.
+    table.selection().select_item(1, true);
+    drain_idle();
+    emit_key_pressed(
+        table.widget(),
+        gtk::gdk::Key::F10,
+        gtk::gdk::ModifierType::SHIFT_MASK,
+    );
+    drain_idle();
+    assert_eq!(
+        seen.borrow().as_slice(),
+        &[Some("two".to_owned())],
+        "Shift+F10 presents a context menu for the selected row"
+    );
+    win.close();
+}
+
 /// Re-executes this test binary under a fresh Xvfb server when `xvfb-run` is
 /// available. The environment marker prevents infinite recursion; if Xvfb is
 /// not installed but a real `DISPLAY` exists, tests continue on that display.
@@ -1609,5 +1822,8 @@ fn main() {
     test_search_highlights_labels_and_ignores_marked_subtrees();
     test_search_sorting_activation_selection_and_link_highlight();
     test_search_with_memento_apply_and_snapshot();
+    test_context_menu_right_click_selects_and_reports_target();
+    test_context_menu_right_click_empty_space_reports_none();
+    test_context_menu_shift_f10_targets_focused_row();
     println!("gtk_widget integration tests passed");
 }

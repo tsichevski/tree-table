@@ -245,6 +245,44 @@ controlled by domain ID ``R`` regardless of active sort order or branch depth:
 For direct GObject access without row IDs, use ``selected_item(&self) -> Option<T>``
 and ``selected_items(&self) -> Vec<T>``.
 
+Row & Cell Context Menus
+------------------------
+
+Register a handler with ``TreeTable::connect_context_menu``. It is invoked
+for a secondary (right) mouse click or for the ``Menu`` / ``Shift+F10``
+keys, and receives a ``ContextMenuTarget<'a, T, Id>``:
+
+- ``item`` — the row under the pointer, unwrapped from ``gtk::TreeListRow``
+  in ``TableMode::Tree``; for keyboard triggers, the focused (or first
+  selected) row. ``None`` on empty space below the last row.
+- ``column_id`` — the identifier of the column under the pointer, if
+  resolvable; ``None`` for keyboard triggers or empty space.
+
+Return ``Some(ContextMenu)`` to present a menu or ``None`` to show none.
+A ``ContextMenu`` wraps a ``gio::MenuModel`` plus an optional
+``gio::ActionGroup`` (``ContextMenu::new`` / ``ContextMenu::with_actions``,
+with ``From`` implementations for ``gio::MenuModel``, ``gio::Menu``, and
+``(M, A)`` pairs). When an action group is present it is inserted on the
+underlying ``gtk::ColumnView`` under the ``"ctx"`` prefix, so menu item
+targets use ``"ctx.<name>"``; the group and the popover are removed again
+when the popover closes. The popover is anchored at the pointer (or at the
+focused row's bounds for keyboard triggers), behaves identically in
+``TableMode::Flat`` and ``TableMode::Tree`` (including while live search
+filtering is active), and works with both selection modes. Right-clicking
+an unselected row selects it first; in ``SelectionMode::Single`` that
+selection is exclusive.
+
+.. code-block:: rust
+
+   table.connect_context_menu(|target: ContextMenuTarget<'_, Item, String>| {
+       let Some(item) = target.item else { return None };
+       let actions = gio::SimpleActionGroup::new();
+       actions.add_action_full(&gio::Action::new("inspect", None::<&str>));
+       let menu = gio::Menu::new();
+       menu.append_item(&gio::MenuItem::new(Some("Inspect"), Some("ctx.inspect")));
+       Some(ContextMenu::with_actions(menu.upcast(), actions.upcast()))
+   });
+
 Persisting View State with ``TableMemento``
 -------------------------------------------
 

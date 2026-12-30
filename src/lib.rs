@@ -38,8 +38,8 @@ pub use picker::build_column_picker;
 pub use pin::PinnedColumn;
 pub use search::{SearchQuery, highlight_ranges, matches};
 pub use spec::{
-    BindCellFn, ChildrenFn, ColumnId, ColumnSpec, MakeCellFn, RowId, RowIdFn, SearchTextFn,
-    SelectionMode, TableConfig, TableMemento, TableMode, TableStyle, TableWidth,
-    ignore_search_highlight,
+    BindCellFn, ChildrenFn, ColumnId, ColumnSpec, ContextMenu, ContextMenuTarget, MakeCellFn,
+    RowId, RowIdFn, SearchTextFn, SelectionMode, TableConfig, TableMemento, TableMode, TableStyle,
+    TableWidth, ignore_search_highlight,
 };
 pub use widget::{ColumnEntry, NormalizedLayout, TreeTable, normalize_layout, render_table_css};

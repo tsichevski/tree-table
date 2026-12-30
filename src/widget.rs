@@ -31,6 +31,16 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use gtk::{gio, glib, prelude::*};
 
+/// Callback invoked when a context menu is requested for a row.
+pub(crate) type ContextMenuHandler<T, Id> =
+    Box<dyn for<'a> Fn(ContextMenuTarget<'a, T, Id>) -> Option<ContextMenu> + 'static>;
+/// Maps a cell-content widget pointer to the weak cell/item pair recorded at bind time.
+type CellBindings = std::rc::Rc<
+    std::cell::RefCell<
+        std::collections::HashMap<usize, (glib::WeakRef<gtk::Widget>, glib::WeakRef<glib::Object>)>,
+    >,
+>;
+
 use crate::model::{
     CellRefreshFn, ChildrenCallback, SearchExtractor, SearchState, bind_model_with_search,
     extract_item, extract_row,
@@ -38,8 +48,9 @@ use crate::model::{
 use crate::pin::PinnedColumn;
 use crate::search::{SearchQuery, highlight_ranges};
 use crate::spec::{
-    BindCellFn, ColumnId, ColumnSpec, MakeCellFn, RowId, RowIdFn, SelectionMode, TableMemento,
-    TableMode, TableStyle, TableWidth, TooltipFn, is_search_highlight_ignored,
+    BindCellFn, ColumnId, ColumnSpec, ContextMenu, ContextMenuTarget, MakeCellFn, RowId, RowIdFn,
+    SelectionMode, TableMemento, TableMode, TableStyle, TableWidth, TooltipFn,
+    is_search_highlight_ignored,
 };
 
 static NEXT_STYLE_ID: AtomicUsize = AtomicUsize::new(1);
@@ -199,15 +210,328 @@ struct TreeTableInner<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId
     css_provider: gtk::CssProvider,
     style: RefCell<TableStyle>,
     table_width: RefCell<TableWidth>,
+    /// Callback registered via [`TreeTable::connect_context_menu`], if any.
+    context_menu_handler: RefCell<Option<ContextMenuHandler<T, Id>>>,
+    /// Cell-widget pointer -> (weak cell widget, weak bound item).
+    ///
+    /// `gtk::ColumnViewCell` is a `GObject`, not a widget, so a `pick`
+    /// chain never contains the cell itself. The bound item is instead
+    /// recovered from the cell's content widget, recorded at bind time.
+    cell_bindings: CellBindings,
+    /// The currently presented context-menu popover, if one is open.
+    active_popover: RefCell<Option<gtk::PopoverMenu>>,
 }
 
 impl<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> Drop for TreeTableInner<T, Id, R> {
     fn drop(&mut self) {
+        self.dismiss_active_popover();
         gtk::style_context_remove_provider_for_display(&self.view.display(), &self.css_provider);
     }
 }
 
-/// Unified configurable `Flat` / `Tree` table controller over `gtk::ColumnView`.
+impl<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> TreeTableInner<T, Id, R> {
+    /// Closes and unparents the open context-menu popover, if any, and
+    /// clears its `"ctx"` action group.
+    fn dismiss_active_popover(&self) {
+        if let Some(popover) = self.active_popover.borrow_mut().take() {
+            popover.popdown();
+            popover.unparent();
+            self.view
+                .insert_action_group("ctx", None::<&gio::ActionGroup>);
+        }
+    }
+
+    /// Presents `menu` in a `gtk::PopoverMenu` anchored at `rect` on the
+    /// view, replacing any previously presented context menu.
+    fn present_context_menu(
+        &self,
+        menu: ContextMenu,
+        rect: gtk::gdk::Rectangle,
+        weak: std::rc::Weak<TreeTableInner<T, Id, R>>,
+    ) {
+        self.dismiss_active_popover();
+        let popover = gtk::PopoverMenu::from_model(Some(&menu.model));
+        if let Some(actions) = menu.actions {
+            self.view.insert_action_group("ctx", Some(&actions));
+        }
+        popover.set_parent(&self.view);
+        popover.set_pointing_to(Some(&rect));
+        popover.connect_closed(move |popover| {
+            popover.unparent();
+            if let Some(inner) = weak.upgrade() {
+                inner
+                    .view
+                    .insert_action_group("ctx", None::<&gio::ActionGroup>);
+                let mut slot = inner.active_popover.borrow_mut();
+                if slot.as_ref() == Some(popover) {
+                    *slot = None;
+                }
+            }
+        });
+        *self.active_popover.borrow_mut() = Some(popover.clone());
+        popover.popup();
+    }
+
+    /// Invokes the registered context-menu handler for `item` (borrowed from
+    /// `obj`) and, if it returns a menu, presents it at `rect`.
+    fn invoke_context_menu(
+        &self,
+        obj: &glib::Object,
+        column_id: Option<Id>,
+        rect: gtk::gdk::Rectangle,
+        weak: std::rc::Weak<TreeTableInner<T, Id, R>>,
+    ) {
+        let item = extract_item::<T>(obj);
+        let guard = self.context_menu_handler.borrow();
+        let menu = match guard.as_ref() {
+            Some(handler) => handler(ContextMenuTarget {
+                item: item.as_ref(),
+                column_id: column_id.as_ref(),
+            }),
+            None => return,
+        };
+        drop(guard);
+        if let Some(menu) = menu {
+            self.present_context_menu(menu, rect, weak);
+        }
+    }
+
+    /// The item currently bound to `widget`, if it is a live cell content
+    /// widget recorded at bind time.
+    fn bound_item_for_widget(&self, widget: &gtk::Widget) -> Option<glib::Object> {
+        let mut bindings = self.cell_bindings.borrow_mut();
+        let key = widget.as_ptr() as usize;
+        let (weak_widget, weak_item) = bindings.get(&key)?.clone();
+        let Some(upgraded) = weak_widget.upgrade() else {
+            bindings.remove(&key);
+            return None;
+        };
+        if upgraded.as_ptr() != widget.as_ptr() {
+            bindings.remove(&key);
+            return None;
+        }
+        weak_item.upgrade()
+    }
+
+    /// Walks `start` and its ancestors up to the view, returning the first
+    /// bound item found along the way. Each ancestor's subtree is also
+    /// searched, since a `pick` may land on a cell widget itself rather
+    /// than on the bound content widget inside it.
+    fn bound_item_in_chain(&self, start: &gtk::Widget) -> Option<glib::Object> {
+        let mut current = Some(start.clone());
+        while let Some(widget) = current {
+            if let Some(item) = self.bound_item_for_widget(&widget) {
+                return Some(item);
+            }
+            if let Some(item) = self.bound_item_in_subtree(&widget) {
+                return Some(item);
+            }
+            if widget == self.view {
+                break;
+            }
+            current = widget.parent();
+        }
+        None
+    }
+
+    /// Depth-first search of `widget`'s descendants for a bound item,
+    /// limited to two levels: a picked cell widget holds its content
+    /// widget directly, and a picked row widget holds cell widgets.
+    /// Deeper searches would wrongly descend from the list view into
+    /// rows that are not under the pointer.
+    fn bound_item_in_subtree(&self, widget: &gtk::Widget) -> Option<glib::Object> {
+        self.bound_item_in_subtree_depth(widget, 2)
+    }
+
+    fn bound_item_in_subtree_depth(
+        &self,
+        widget: &gtk::Widget,
+        depth: usize,
+    ) -> Option<glib::Object> {
+        if depth == 0 {
+            return None;
+        }
+        let mut child = widget.first_child();
+        while let Some(current) = child {
+            if let Some(item) = self.bound_item_for_widget(&current) {
+                return Some(item);
+            }
+            if let Some(item) = self.bound_item_in_subtree_depth(&current, depth - 1) {
+                return Some(item);
+            }
+            child = current.next_sibling();
+        }
+        None
+    }
+
+    /// Position of `item` in the selection model, by object identity.
+    fn position_of_item(&self, item: &glib::Object) -> Option<u32> {
+        let model = self.selection.upcast_ref::<gio::ListModel>();
+        for pos in 0..gio::prelude::ListModelExt::n_items(model) {
+            if let Some(candidate) = gio::prelude::ListModelExt::item(model, pos)
+                && candidate.as_ptr() == item.as_ptr()
+            {
+                return Some(pos);
+            }
+        }
+        None
+    }
+
+    /// Column id stamped on any widget in `chain`, if resolvable.
+    fn column_id_in_chain(&self, chain: &[gtk::Widget]) -> Option<Id> {
+        chain
+            .iter()
+            .find_map(|widget| self.column_id_in_subtree(widget))
+    }
+
+    /// Id stamped on `widget` or any descendant, if resolvable.
+    fn column_id_in_subtree(&self, widget: &gtk::Widget) -> Option<Id> {
+        self.column_id_in_subtree_depth(widget, 2)
+    }
+
+    fn column_id_in_subtree_depth(&self, widget: &gtk::Widget, depth: usize) -> Option<Id> {
+        if let Some(id) = self
+            .registered
+            .iter()
+            .find(|r| r.id.to_string() == widget.widget_name())
+            .map(|r| r.id.clone())
+        {
+            return Some(id);
+        }
+        if depth == 0 {
+            return None;
+        }
+        let mut child = widget.first_child();
+        while let Some(current) = child {
+            if let Some(id) = self.column_id_in_subtree_depth(&current, depth - 1) {
+                return Some(id);
+            }
+            child = current.next_sibling();
+        }
+        None
+    }
+
+    /// Handles a secondary (right) mouse click at view-relative `(x, y)`.
+    fn on_secondary_pressed(&self, x: f64, y: f64, weak: std::rc::Weak<TreeTableInner<T, Id, R>>) {
+        let Some(picked) = self.view.pick(x, y, gtk::PickFlags::DEFAULT) else {
+            return;
+        };
+        // Walk the ancestor chain from the picked widget up to the view.
+        let mut chain = Vec::new();
+        let mut current = Some(picked.clone());
+        while let Some(widget) = current {
+            chain.push(widget.clone());
+            if widget == self.view {
+                break;
+            }
+            current = widget.parent();
+        }
+        // Header clicks are not row clicks.
+        if let Some(header) = header_widget(&self.view)
+            && chain.iter().any(|widget| widget == &header)
+        {
+            return;
+        }
+        // Resolve the bound item and column from the chain. The cell
+        // itself is a `GObject`, so the item comes from the cell's content
+        // widget via the bind-time registry.
+        let item_obj = self.bound_item_in_chain(&picked);
+        let column_id = self.column_id_in_chain(&chain);
+        let cell_position = item_obj
+            .as_ref()
+            .and_then(|item| self.position_of_item(item));
+        // Selection synchronisation.
+        if let Some(pos) = cell_position
+            && !self.selection.is_selected(pos)
+        {
+            self.selection.select_item(pos, true);
+        }
+        let Some(obj) = item_obj else {
+            // Empty space below all rows: pass (None, None) and leave the
+            // selection unchanged.
+            let guard = self.context_menu_handler.borrow();
+            let menu = guard.as_ref().and_then(|handler| {
+                handler(ContextMenuTarget {
+                    item: None,
+                    column_id: None,
+                })
+            });
+            drop(guard);
+            if let Some(menu) = menu {
+                self.present_context_menu(
+                    menu,
+                    gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1),
+                    weak,
+                );
+            }
+            return;
+        };
+        let rect = gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1);
+        self.invoke_context_menu(&obj, column_id, rect, weak);
+    }
+
+    /// Handles a `Menu` / `Shift+F10` key press, presenting a context menu
+    /// for the focused (or selected) row. Returns
+    /// `glib::Propagation::Stop` when a popover was presented.
+    #[allow(deprecated)]
+    fn on_context_key(
+        &self,
+        key: gtk::gdk::Key,
+        state: gtk::gdk::ModifierType,
+        weak: std::rc::Weak<TreeTableInner<T, Id, R>>,
+    ) -> glib::Propagation {
+        let is_context_key = key == gtk::gdk::Key::Menu
+            || (key == gtk::gdk::Key::F10 && state.contains(gtk::gdk::ModifierType::SHIFT_MASK));
+        if !is_context_key {
+            return glib::Propagation::Proceed;
+        }
+        // Prefer the focused row's cell, falling back to the first
+        // selected position.
+        let mut item_obj: Option<glib::Object> = None;
+        let mut rect = gtk::gdk::Rectangle::new(0, 0, 1, 1);
+        let mut column_id: Option<Id> = None;
+        if let Some(focus) = self.view.focus_child() {
+            let mut chain = Vec::new();
+            let mut current = Some(focus.clone());
+            while let Some(widget) = current {
+                chain.push(widget.clone());
+                if widget == self.view {
+                    break;
+                }
+                current = widget.parent();
+            }
+            column_id = self.column_id_in_chain(&chain);
+            item_obj = self.bound_item_in_chain(&focus);
+            if item_obj.is_some()
+                && let Some((fx, fy)) = focus.translate_coordinates(&self.view, 0.0, 0.0)
+            {
+                rect = gtk::gdk::Rectangle::new(
+                    fx as i32,
+                    fy as i32,
+                    focus.allocated_width().max(1),
+                    focus.allocated_height().max(1),
+                );
+            }
+        }
+        if item_obj.is_none()
+            && let Some((_, pos)) = gtk::BitsetIter::init_first(&self.selection.selection())
+            && let Some(obj) =
+                gio::prelude::ListModelExt::item(self.selection.upcast_ref::<gio::ListModel>(), pos)
+        {
+            item_obj = Some(obj);
+        }
+        let Some(obj) = item_obj else {
+            return glib::Propagation::Proceed;
+        };
+        if self.context_menu_handler.borrow().is_none() {
+            return glib::Propagation::Proceed;
+        }
+        self.invoke_context_menu(&obj, column_id, rect, weak);
+        glib::Propagation::Stop
+    }
+}
+
+/// Unified `Flat` / `Tree` table controller over `gtk::ColumnView`.
 pub struct TreeTable<T: glib::object::IsA<glib::Object>, Id: ColumnId = String, R: RowId = ()> {
     inner: Rc<TreeTableInner<T, Id, R>>,
     _marker: PhantomData<fn() -> T>,
@@ -361,6 +685,7 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> TreeTable<T, Id
             .collect();
         let search = Rc::new(SearchState::new(search_extractors, children_cb.clone()));
 
+        let cell_bindings: CellBindings = Rc::new(RefCell::new(HashMap::new()));
         let mut registered: Vec<RegisteredColumn<Id>> = Vec::with_capacity(columns.len());
         let mut pinned_spec: Option<(Id, gtk::ColumnViewColumn)> = None;
 
@@ -375,6 +700,7 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> TreeTable<T, Id
                 spec.tooltip_text,
                 searchable,
                 Rc::clone(&search),
+                Rc::clone(&cell_bindings),
             );
 
             let initial_visible = if use_expander {
@@ -441,9 +767,13 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> TreeTable<T, Id
                 css_provider,
                 style: RefCell::new(TableStyle::default()),
                 table_width: RefCell::new(TableWidth::default()),
+                context_menu_handler: RefCell::new(None),
+                active_popover: RefCell::new(None),
+                cell_bindings,
             }),
             _marker: PhantomData,
         };
+        table.attach_context_controllers();
         // Apply the default policy so a freshly built table already expands
         // (and its auto-sized columns share the pane) before the caller
         // optionally calls `set_table_width`.
@@ -640,6 +970,63 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> TreeTable<T, Id
                 f(&item);
             }
         })
+    }
+
+    /// Registers the callback invoked when the user requests a context
+    /// menu via secondary (right) mouse click or the `Menu` / `Shift+F10`
+    /// keyboard shortcut.
+    ///
+    /// If the callback returns `Some(menu)`, a `gtk::PopoverMenu` is
+    /// anchored at the pointer coordinates (or the focused row bounds for
+    /// keyboard triggers) and presented. Returning `None` suppresses the
+    /// popover. Re-registering replaces any previously registered
+    /// callback.
+    ///
+    /// Pointer-triggered invocations first apply the standard
+    /// right-click selection behaviour: a right-clicked row that is not
+    /// already selected is selected exclusively, while an already
+    /// selected row (including one in a multi-selection) keeps the
+    /// existing selection, and clicks on empty space leave the
+    /// selection untouched.
+    pub fn connect_context_menu<F, M>(&self, f: F)
+    where
+        F: Fn(ContextMenuTarget<'_, T, Id>) -> Option<M> + 'static,
+        M: Into<ContextMenu>,
+    {
+        let handler: ContextMenuHandler<T, Id> = Box::new(move |target| f(target).map(Into::into));
+        *self.inner.context_menu_handler.borrow_mut() = Some(handler);
+    }
+
+    /// Attaches the secondary-button gesture and the context-menu key
+    /// controller to the underlying `gtk::ColumnView`. Uses weak
+    /// references so the controllers cannot keep the table alive.
+    fn attach_context_controllers(&self) {
+        let weak = Rc::downgrade(&self.inner);
+
+        let gesture_weak = weak.clone();
+        let gesture = gtk::GestureClick::new();
+        gesture.set_button(gtk::gdk::BUTTON_SECONDARY);
+        gesture.set_propagation_phase(gtk::PropagationPhase::Capture);
+        gesture.connect_pressed(move |_, n_press, x, y| {
+            if n_press != 1 {
+                return;
+            }
+            if let Some(inner) = gesture_weak.upgrade() {
+                inner.on_secondary_pressed(x, y, gesture_weak.clone());
+            }
+        });
+        self.inner.view.add_controller(gesture);
+
+        let key = gtk::EventControllerKey::new();
+        key.set_propagation_phase(gtk::PropagationPhase::Capture);
+        key.connect_key_pressed(move |_, key, _, state| {
+            if let Some(inner) = weak.upgrade() {
+                inner.on_context_key(key, state, weak.clone())
+            } else {
+                glib::Propagation::Proceed
+            }
+        });
+        self.inner.view.add_controller(key);
     }
 
     /// Returns `true` when column `0` is pinned (`TableMode::Tree`).
@@ -1227,6 +1614,7 @@ fn rebind_cell<T: glib::object::IsA<glib::Object>>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_column_factory<T: glib::object::IsA<glib::Object>>(
     use_expander: bool,
     cell_name: String,
@@ -1235,6 +1623,7 @@ fn build_column_factory<T: glib::object::IsA<glib::Object>>(
     tooltip_text: Option<TooltipFn<T>>,
     searchable: bool,
     search_state: Rc<SearchState>,
+    cell_bindings: CellBindings,
 ) -> gtk::SignalListItemFactory {
     let factory = gtk::SignalListItemFactory::new();
     let bind_cell: Rc<BindCellFn<T>> = Rc::new(bind_cell);
@@ -1257,6 +1646,7 @@ fn build_column_factory<T: glib::object::IsA<glib::Object>>(
     let refresh: CellRefreshFn = {
         let bind_cell = Rc::clone(&bind_cell);
         let tooltip_text = tooltip_text.clone();
+        let cell_bindings = Rc::clone(&cell_bindings);
         Rc::new(move |cell: &gtk::ColumnViewCell, query: &SearchQuery| {
             rebind_cell(
                 cell,
@@ -1266,6 +1656,18 @@ fn build_column_factory<T: glib::object::IsA<glib::Object>>(
                 searchable,
                 query,
             );
+            if let (Some(content), Some(item)) = (
+                content_widget(cell, use_expander),
+                cell.item().and_then(|raw| extract_item::<T>(&raw)),
+            ) {
+                cell_bindings.borrow_mut().insert(
+                    content.as_ptr() as usize,
+                    (
+                        content.downgrade(),
+                        item.upcast::<glib::Object>().downgrade(),
+                    ),
+                );
+            }
         })
     };
 
@@ -1282,23 +1684,31 @@ fn build_column_factory<T: glib::object::IsA<glib::Object>>(
         }
     });
 
-    factory.connect_unbind(move |_, obj| {
-        let Some(cell) = obj.downcast_ref::<gtk::ColumnViewCell>() else {
-            return;
-        };
-        search_state.unregister_cell(cell);
-        if let Some(content) = content_widget(cell, use_expander) {
-            clear_search_highlight(&content);
-        }
-        if use_expander {
-            if let Some(expander) = cell.child().and_downcast::<gtk::TreeExpander>() {
-                if let Some(link) = expander.child().and_downcast::<crate::spec::LinkCell>() {
-                    link.set_bound_item(None);
-                }
-                expander.set_list_row(None);
+    factory.connect_unbind({
+        let cell_bindings = Rc::clone(&cell_bindings);
+        move |_, obj| {
+            let Some(cell) = obj.downcast_ref::<gtk::ColumnViewCell>() else {
+                return;
+            };
+            if let Some(content) = content_widget(cell, use_expander) {
+                cell_bindings
+                    .borrow_mut()
+                    .remove(&(content.as_ptr() as usize));
             }
-        } else if let Some(link) = cell.child().and_downcast::<crate::spec::LinkCell>() {
-            link.set_bound_item(None);
+            search_state.unregister_cell(cell);
+            if let Some(content) = content_widget(cell, use_expander) {
+                clear_search_highlight(&content);
+            }
+            if use_expander {
+                if let Some(expander) = cell.child().and_downcast::<gtk::TreeExpander>() {
+                    if let Some(link) = expander.child().and_downcast::<crate::spec::LinkCell>() {
+                        link.set_bound_item(None);
+                    }
+                    expander.set_list_row(None);
+                }
+            } else if let Some(link) = cell.child().and_downcast::<crate::spec::LinkCell>() {
+                link.set_bound_item(None);
+            }
         }
     });
 

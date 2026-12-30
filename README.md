@@ -40,6 +40,7 @@ GTK 4 deprecated `GtkTreeView` and `GtkTreeStore` in version 4.10 in favor of li
 - **Full `serde` `TableMemento`**: Capture and restore column order, hidden columns, primary sort column/direction, expanded branches, selected domain row IDs, and horizontal/vertical scroll offsets (`snapshot_memento` / `apply_memento`).
 - **Per-instance runtime CSS styling (`TableStyle`)**: Adjust font size (`pt`), minimum row height (`px`), and vertical cell padding (`px`) per `TreeTable` instance without affecting other `ColumnView` widgets.
 - **Built-in column chooser (`build_column_picker`)**: Ready-made `gtk::Popover` for toggling column visibility and moving columns left/right.
+- **Row & cell context menus (`connect_context_menu`)**: Right-click or `Menu` / `Shift+F10` presents a `gtk::PopoverMenu` for the row (and column) under the pointer, in both `Flat` and `Tree` modes.
 
 ## Searching and Filtering
 
@@ -103,6 +104,35 @@ ignore_search_highlight(badge.upcast_ref());
 Search is transient view state: it is not stored in `TableMemento` and starts
 empty whenever a view is rebuilt. `apply_memento` keeps working while search is
 active and clearing search reveals the full model again.
+
+## Context Menus
+
+Register a handler with `TreeTable::connect_context_menu`. It receives a
+`ContextMenuTarget` describing the row item under the pointer (or the focused
+/ selected row for keyboard triggers) and the column ID under the pointer,
+and returns `Some(ContextMenu)` to present a menu or `None` to show none.
+Right-clicking a row selects it (exclusively in `Single` mode); clicking
+empty space reports `(None, None)`.
+
+```rust
+use gtk::prelude::*;
+use gtk4_tree_table::{ContextMenu, ContextMenuTarget};
+
+table.connect_context_menu(|target: ContextMenuTarget<'_, Node, String>| {
+    let Some(item) = target.item else { return None };
+    // `target.column_id` is `Some` for pointer triggers, `None` for keyboard.
+    let actions = gio::SimpleActionGroup::new();
+    actions.add_action_full(&gio::Action::new("inspect", None::<&str>));
+    let menu = gio::Menu::new();
+    menu.append_item(&gio::MenuItem::new(Some("Inspect"), Some("ctx.inspect")));
+    Some(ContextMenu::with_actions(menu.upcast(), actions.upcast()))
+});
+```
+
+The menu is rendered by a `gtk::PopoverMenu` anchored at the pointer (or the
+focused row for keyboard triggers). When the returned menu carries an action
+group, it is inserted on the view under the `"ctx"` prefix (so item targets
+use `"ctx.<name>"`) and removed again when the popover closes.
 
 ## Project Layout
 
