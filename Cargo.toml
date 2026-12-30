@@ -9,6 +9,14 @@ repository = "https://github.com/tsichevski/tree-table"
 readme = "README.md"
 keywords = ["gtk4", "columnview", "treeview", "table", "gui"]
 categories = ["gui"]
+exclude = [
+    ".github/",
+    "docs/images/",
+]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
 gtk = { package = "gtk4", version = "0.11", features = ["v4_12"] }
