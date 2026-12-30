@@ -3,6 +3,12 @@ name = "tree-table"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
+description = "Reusable GTK 4 ColumnView wrapper supporting Flat and Tree modes, mementos, and column customization"
+license = "MIT"
+repository = "https://github.com/tsichevski/tree-table"
+readme = "README.md"
+keywords = ["gtk4", "columnview", "treeview", "table", "gui"]
+categories = ["gui"]
 
 [dependencies]
 gtk = { package = "gtk4", version = "0.11", features = ["v4_12"] }
