@@ -233,6 +233,25 @@ fn set_status_text(status: &gtk::Label, text: &str) {
     status.set_tooltip_text(Some(text));
 }
 
+const SEARCH_HINT: &str =
+    "Incremental search: try \"pipeline\" (hidden Notes), \"rs\", or \"alice\"";
+
+fn update_search_summary(search_status: &gtk::Label, table: &TreeTable<DemoItem, String, u64>) {
+    let query = table.search_query();
+    if query.is_empty() {
+        set_status_text(search_status, SEARCH_HINT);
+        return;
+    }
+    let count = table.search_match_count();
+    let noun = if count == 1 { "match" } else { "matches" };
+    set_status_text(
+        search_status,
+        &format!(
+            "{count} direct {noun} for \"{query}\" — matches highlighted, tree ancestors retained"
+        ),
+    );
+}
+
 /// Initial column widths in pixels, shared by `demo_columns` and
 /// `default_memento` so the Reset button restores exactly the layout the
 /// table is built with. Visible columns sum to ~960 px, close to the
@@ -276,7 +295,8 @@ fn demo_columns(status: &gtk::Label) -> Vec<ColumnSpec<DemoItem>> {
             })),
         )
         .initial_width(initial_width("name"))
-        .sorter(string_sorter("name")),
+        .sorter(string_sorter("name"))
+        .search_text(|item: &DemoItem| item.name()),
         ColumnSpec::new(
             "kind",
             "Type",
@@ -289,7 +309,8 @@ fn demo_columns(status: &gtk::Label) -> Vec<ColumnSpec<DemoItem>> {
             None,
         )
         .initial_width(initial_width("kind"))
-        .sorter(string_sorter("kind")),
+        .sorter(string_sorter("kind"))
+        .search_text(|item: &DemoItem| item.kind()),
         ColumnSpec::new(
             "size",
             "Size",
@@ -329,7 +350,8 @@ fn demo_columns(status: &gtk::Label) -> Vec<ColumnSpec<DemoItem>> {
         )
         .default_visible(false)
         .initial_width(initial_width("notes"))
-        .sorter(string_sorter("notes")),
+        .sorter(string_sorter("notes"))
+        .search_text(|item: &DemoItem| item.notes()),
         ColumnSpec::link(
             "author",
             "Author",
@@ -352,7 +374,8 @@ fn demo_columns(status: &gtk::Label) -> Vec<ColumnSpec<DemoItem>> {
             })),
         )
         .initial_width(initial_width("author"))
-        .sorter(string_sorter("author")),
+        .sorter(string_sorter("author"))
+        .search_text(|item: &DemoItem| item.author()),
         ColumnSpec::new(
             "priority",
             "Priority",
@@ -365,7 +388,8 @@ fn demo_columns(status: &gtk::Label) -> Vec<ColumnSpec<DemoItem>> {
             None,
         )
         .initial_width(initial_width("priority"))
-        .sorter(string_sorter("priority")),
+        .sorter(string_sorter("priority"))
+        .search_text(|item: &DemoItem| item.priority()),
         ColumnSpec::new(
             "status",
             "Status",
@@ -378,7 +402,8 @@ fn demo_columns(status: &gtk::Label) -> Vec<ColumnSpec<DemoItem>> {
             None,
         )
         .initial_width(initial_width("status"))
-        .sorter(string_sorter("status")),
+        .sorter(string_sorter("status"))
+        .search_text(|item: &DemoItem| item.status()),
         ColumnSpec::new(
             "last_accessed",
             "Last Accessed",
@@ -685,6 +710,24 @@ fn build_ui(app: &gtk::Application) {
         .margin_bottom(6)
         .build();
 
+    let search_entry = gtk::SearchEntry::builder()
+        .placeholder_text("Incremental search (try: pipeline, rs, alice)")
+        .search_delay(0)
+        .hexpand(true)
+        .build();
+    search_entry.set_tooltip_text(Some(concat!(
+        "Live case-insensitive substring search across Name, Type, hidden Notes, Author, ",
+        "Priority, and Status. Matching text is highlighted; tree mode keeps and ",
+        "auto-expands ancestors.",
+    )));
+    let search_status = gtk::Label::builder()
+        .label(SEARCH_HINT)
+        .xalign(0.0)
+        .ellipsize(gtk::pango::EllipsizeMode::End)
+        .max_width_chars(58)
+        .build();
+    let clear_search_btn = gtk::Button::with_label("Clear Search");
+
     let active_table = Rc::new(RefCell::new(build_demo_table(
         true,
         SelectionMode::Single,
@@ -792,6 +835,32 @@ fn build_ui(app: &gtk::Application) {
 
     wire_table_signals(&active_table.borrow(), SelectionMode::Single);
 
+    let apply_search = {
+        let active_table = Rc::clone(&active_table);
+        let search_entry = search_entry.clone();
+        let search_status = search_status.clone();
+        Rc::new(move || {
+            let query = search_entry.text();
+            let table = active_table.borrow();
+            table.set_search(&query);
+            update_search_summary(&search_status, &table);
+        })
+    };
+
+    {
+        let apply_search = Rc::clone(&apply_search);
+        search_entry.connect_search_changed(move |_| apply_search());
+    }
+
+    {
+        let search_entry = search_entry.clone();
+        let apply_search = Rc::clone(&apply_search);
+        clear_search_btn.connect_clicked(move |_| {
+            search_entry.set_text("");
+            apply_search();
+        });
+    }
+
     let rebuild_table = {
         let active_table = Rc::clone(&active_table);
         let current_style = Rc::clone(&current_style);
@@ -802,6 +871,8 @@ fn build_ui(app: &gtk::Application) {
         let multi_switch = multi_switch.clone();
         let status = status.clone();
         let wire_table_signals = wire_table_signals.clone();
+        let search_entry = search_entry.clone();
+        let search_status = search_status.clone();
         move || {
             let memento = active_table.borrow().snapshot_memento();
             let is_tree = mode_switch.is_active();
@@ -819,6 +890,10 @@ fn build_ui(app: &gtk::Application) {
                 &status,
             );
             new_table.apply_memento(&memento);
+            // Search is transient view state rather than part of TableMemento,
+            // so re-apply the current entry text to the rebuilt table.
+            new_table.set_search(&search_entry.text());
+            update_search_summary(&search_status, &new_table);
             apply_width_policy(&new_table, &scroller, current_width.get());
             wire_table_signals(&new_table, sel_mode);
 
@@ -1002,6 +1077,19 @@ fn build_ui(app: &gtk::Application) {
         width_spin.connect_value_changed(move |_| apply_w());
     }
 
+    let search_bar = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(8)
+        .margin_start(8)
+        .margin_end(8)
+        .margin_top(2)
+        .margin_bottom(2)
+        .build();
+    search_bar.append(&gtk::Label::new(Some("Search:")));
+    search_bar.append(&search_entry);
+    search_bar.append(&clear_search_btn);
+    search_bar.append(&search_status);
+
     let primary_bar = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
         .spacing(8)
@@ -1042,6 +1130,7 @@ fn build_ui(app: &gtk::Application) {
         .orientation(gtk::Orientation::Vertical)
         .build();
     root_box.append(&primary_bar);
+    root_box.append(&search_bar);
     root_box.append(&style_bar);
     root_box.append(&scroller);
     root_box.append(&status);
