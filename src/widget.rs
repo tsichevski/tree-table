@@ -31,11 +31,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use gtk::{gio, glib, prelude::*};
 
-use crate::model::{bind_model, extract_item, extract_row};
+use crate::model::{
+    CellRefreshFn, ChildrenCallback, SearchExtractor, SearchState, bind_model_with_search,
+    extract_item, extract_row,
+};
 use crate::pin::PinnedColumn;
+use crate::search::{SearchQuery, highlight_ranges};
 use crate::spec::{
     BindCellFn, ColumnId, ColumnSpec, MakeCellFn, RowId, RowIdFn, SelectionMode, TableMemento,
-    TableMode, TableStyle, TableWidth, TooltipFn,
+    TableMode, TableStyle, TableWidth, TooltipFn, is_search_highlight_ignored,
 };
 
 static NEXT_STYLE_ID: AtomicUsize = AtomicUsize::new(1);
@@ -177,12 +181,20 @@ struct RegisteredColumn<Id: ColumnId> {
     initial_width: i32,
 }
 
+enum ExpansionSnapshot<R> {
+    RowIds(Vec<R>),
+    Objects(Vec<glib::Object>),
+}
+
 struct TreeTableInner<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> {
     view: gtk::ColumnView,
     selection: gtk::SelectionModel,
     pin: Option<PinnedColumn<Id>>,
     registered: Vec<RegisteredColumn<Id>>,
     row_id: Option<RowIdFn<T, R>>,
+    is_tree: bool,
+    search: Rc<SearchState>,
+    search_snapshot: RefCell<Option<ExpansionSnapshot<R>>>,
     style_class: String,
     css_provider: gtk::CssProvider,
     style: RefCell<TableStyle>,
@@ -317,7 +329,13 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> TreeTable<T, Id
             "TreeTable requires at least one column"
         );
 
-        let is_tree = matches!(mode, TableMode::Tree { .. });
+        let children_cb: Option<ChildrenCallback> = match mode {
+            TableMode::Flat => None,
+            TableMode::Tree { children } => Some(Rc::new(move |obj: &glib::Object| {
+                obj.downcast_ref::<T>().and_then(&children)
+            })),
+        };
+        let is_tree = children_cb.is_some();
         let view = gtk::ColumnView::builder()
             .reorderable(true)
             .show_row_separators(true)
@@ -326,10 +344,27 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> TreeTable<T, Id
 
         let (style_class, css_provider) = install_style_provider(&view);
 
+        let mut search_extractors: Vec<SearchExtractor> = Vec::new();
+        let columns: Vec<(ColumnSpec<T, Id>, bool)> = columns
+            .into_iter()
+            .map(|mut spec| {
+                let searchable = spec.search_text.is_some();
+                if let Some(search_text) = spec.search_text.take() {
+                    search_extractors.push(Box::new(move |obj: &glib::Object| {
+                        obj.downcast_ref::<T>()
+                            .map(&search_text)
+                            .unwrap_or_default()
+                    }));
+                }
+                (spec, searchable)
+            })
+            .collect();
+        let search = Rc::new(SearchState::new(search_extractors, children_cb.clone()));
+
         let mut registered: Vec<RegisteredColumn<Id>> = Vec::with_capacity(columns.len());
         let mut pinned_spec: Option<(Id, gtk::ColumnViewColumn)> = None;
 
-        for (idx, spec) in columns.into_iter().enumerate() {
+        for (idx, (spec, searchable)) in columns.into_iter().enumerate() {
             let use_expander = is_tree && idx == 0;
             let column_name = spec.id.to_string();
             let factory = build_column_factory::<T>(
@@ -338,6 +373,8 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> TreeTable<T, Id
                 spec.make_cell,
                 spec.bind_cell,
                 spec.tooltip_text,
+                searchable,
+                Rc::clone(&search),
             );
 
             let initial_visible = if use_expander {
@@ -382,7 +419,13 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> TreeTable<T, Id
         let pin =
             pinned_spec.map(|(pin_id, pin_col)| PinnedColumn::install(&view, pin_id, &pin_col));
 
-        let selection = bind_model::<T>(&view, root, mode, selection_mode);
+        let selection = bind_model_with_search(
+            &view,
+            root.clone(),
+            children_cb,
+            selection_mode,
+            Rc::clone(&search),
+        );
 
         let table = Self {
             inner: Rc::new(TreeTableInner {
@@ -391,6 +434,9 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> TreeTable<T, Id
                 pin,
                 registered,
                 row_id,
+                is_tree,
+                search,
+                search_snapshot: RefCell::new(None),
                 style_class,
                 css_provider,
                 style: RefCell::new(TableStyle::default()),
@@ -413,6 +459,165 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> TreeTable<T, Id
     /// Returns the active `gtk::SelectionModel` (`SingleSelection` or `MultiSelection`).
     pub fn selection(&self) -> &gtk::SelectionModel {
         &self.inner.selection
+    }
+
+    /// Replaces the active search query. Empty or whitespace-only input clears
+    /// search and restores the unfiltered model.
+    ///
+    /// Matching is a case-insensitive substring search OR-ed across all columns
+    /// declared with [`ColumnSpec::search_text`]. In tree mode ancestor rows of
+    /// matching descendants are retained and automatically expanded while
+    /// search is active; clearing restores the pre-search expansion state.
+    pub fn set_search(&self, query: &str) {
+        let normalized = SearchQuery::new(query);
+        if normalized.is_empty() {
+            self.clear_search();
+            return;
+        }
+
+        let was_active = !self.inner.search.is_empty();
+        if !was_active && self.inner.is_tree {
+            *self.inner.search_snapshot.borrow_mut() = Some(self.snapshot_expansion());
+        }
+
+        self.inner.search.replace_query(normalized);
+        self.inner.search.update_match_count();
+        self.inner.search.notify_filters();
+        if self.inner.is_tree {
+            self.expand_search_ancestors();
+        }
+        self.inner.search.refresh_cells();
+    }
+
+    /// Clears the active search query and restores the unfiltered model.
+    pub fn clear_search(&self) {
+        if self.inner.search.is_empty() {
+            return;
+        }
+
+        self.inner.search.replace_query(SearchQuery::default());
+        self.inner.search.set_match_count(0);
+        self.inner.search.notify_filters();
+        if self.inner.is_tree {
+            let snapshot = self.inner.search_snapshot.borrow_mut().take();
+            if let Some(snapshot) = snapshot {
+                self.restore_expansion(snapshot);
+            }
+        }
+        self.inner.search.refresh_cells();
+    }
+
+    /// Returns the normalized active query (trimmed), or an empty string when
+    /// search is not active.
+    pub fn search_query(&self) -> String {
+        self.inner.search.query().as_str().to_owned()
+    }
+
+    /// Number of rows that directly matched the active query before ancestor
+    /// retention in tree mode. Returns `0` when no query is active.
+    pub fn search_match_count(&self) -> usize {
+        self.inner.search.match_count()
+    }
+
+    fn snapshot_expansion(&self) -> ExpansionSnapshot<R> {
+        if self.inner.row_id.is_some() {
+            ExpansionSnapshot::RowIds(self.expanded_row_ids())
+        } else {
+            let list = self.inner.selection.upcast_ref::<gio::ListModel>();
+            let n = gio::prelude::ListModelExt::n_items(list);
+            let mut items = Vec::new();
+            for pos in 0..n {
+                let Some(obj) = gio::prelude::ListModelExt::item(list, pos) else {
+                    continue;
+                };
+                let (Some(row), _) = extract_row::<T>(&obj) else {
+                    continue;
+                };
+                if row.is_expanded()
+                    && let Some(item) = row.item()
+                {
+                    items.push(item);
+                }
+            }
+            ExpansionSnapshot::Objects(items)
+        }
+    }
+
+    fn restore_expansion(&self, snapshot: ExpansionSnapshot<R>) {
+        match snapshot {
+            ExpansionSnapshot::RowIds(ids) => self.set_expanded_row_ids(&ids),
+            ExpansionSnapshot::Objects(items) => self.set_expanded_items(&items),
+        }
+    }
+
+    fn set_expanded_items(&self, wanted: &[glib::Object]) {
+        let is_wanted = |obj: &glib::Object| {
+            let ptr = obj.as_ptr();
+            wanted.iter().any(|item| item.as_ptr() == ptr)
+        };
+        let list = self.inner.selection.upcast_ref::<gio::ListModel>();
+
+        let mut pos = gio::prelude::ListModelExt::n_items(list);
+        while pos > 0 {
+            pos -= 1;
+            let Some(obj) = gio::prelude::ListModelExt::item(list, pos) else {
+                continue;
+            };
+            let (Some(row), _) = extract_row::<T>(&obj) else {
+                continue;
+            };
+            if row.is_expanded() && !row.item().is_some_and(|item| is_wanted(&item)) {
+                row.set_expanded(false);
+            }
+        }
+
+        if wanted.is_empty() {
+            return;
+        }
+
+        let mut idx = 0;
+        while idx < gio::prelude::ListModelExt::n_items(list) {
+            if let Some(obj) = gio::prelude::ListModelExt::item(list, idx)
+                && let (Some(row), _) = extract_row::<T>(&obj)
+                && row.is_expandable()
+                && !row.is_expanded()
+                && row.item().is_some_and(|item| is_wanted(&item))
+            {
+                row.set_expanded(true);
+            }
+            idx += 1;
+        }
+    }
+
+    fn expand_search_ancestors(&self) {
+        let list = self.inner.selection.upcast_ref::<gio::ListModel>();
+        loop {
+            let n = gio::prelude::ListModelExt::n_items(list);
+            let mut changed = false;
+            for pos in 0..n {
+                let Some(obj) = gio::prelude::ListModelExt::item(list, pos) else {
+                    continue;
+                };
+                let (Some(row), _) = extract_row::<T>(&obj) else {
+                    continue;
+                };
+                if !row.is_expanded()
+                    && row.is_expandable()
+                    && (row
+                        .children()
+                        .is_some_and(|model| gio::prelude::ListModelExt::n_items(&model) > 0)
+                        || row
+                            .item()
+                            .is_some_and(|item| self.inner.search.has_matching_child(&item)))
+                {
+                    row.set_expanded(true);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
     }
 
     /// Connects a callback invoked when the user double-clicks a row or
@@ -748,7 +953,11 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> TreeTable<T, Id
                 let fixed_w = width_map
                     .get(id)
                     .copied()
-                    .unwrap_or(if reg.initial_width > 0 { reg.initial_width } else { -1 });
+                    .unwrap_or(if reg.initial_width > 0 {
+                        reg.initial_width
+                    } else {
+                        -1
+                    });
                 reg.column.set_fixed_width(fixed_w);
                 // `expand` is re-applied below via `set_table_width` so the
                 // sole-expander rule holds after restore, even for columns
@@ -891,14 +1100,145 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> TreeTable<T, Id
     }
 }
 
+const HIGHLIGHT_BASE_KEY: &str = "tree-table-search-highlight-base";
+
+struct StoredHighlightBase(Option<gtk::pango::AttrList>);
+
+fn content_widget(cell: &gtk::ColumnViewCell, use_expander: bool) -> Option<gtk::Widget> {
+    if use_expander {
+        cell.child()
+            .and_downcast::<gtk::TreeExpander>()
+            .and_then(|expander| expander.child())
+    } else {
+        cell.child()
+    }
+}
+
+fn for_each_highlightable_widget(widget: &gtk::Widget, f: &mut impl FnMut(&gtk::Widget)) {
+    if is_search_highlight_ignored(widget) {
+        return;
+    }
+    f(widget);
+    let mut child = widget.first_child();
+    while let Some(current) = child {
+        for_each_highlightable_widget(&current, f);
+        child = current.next_sibling();
+    }
+}
+
+fn ensure_label_base(label: &gtk::Label) -> Option<gtk::pango::AttrList> {
+    let obj: &glib::Object = label.upcast_ref();
+    let stored = unsafe {
+        obj.data::<StoredHighlightBase>(HIGHLIGHT_BASE_KEY)
+            .map(|ptr| (*ptr.as_ptr()).0.clone())
+    };
+    if let Some(base) = stored {
+        return base;
+    }
+    let base = label.attributes();
+    unsafe {
+        obj.set_data(HIGHLIGHT_BASE_KEY, StoredHighlightBase(base.clone()));
+    }
+    base
+}
+
+fn restore_label_base(label: &gtk::Label) {
+    let obj: &glib::Object = label.upcast_ref();
+    let stored = unsafe { obj.steal_data::<StoredHighlightBase>(HIGHLIGHT_BASE_KEY) };
+    if let Some(StoredHighlightBase(base)) = stored {
+        label.set_attributes(base.as_ref());
+    }
+}
+
+fn clear_search_highlight(widget: &gtk::Widget) {
+    for_each_highlightable_widget(widget, &mut |widget| {
+        if let Some(label) = widget.downcast_ref::<gtk::Label>() {
+            restore_label_base(label);
+        }
+    });
+}
+
+fn apply_search_highlight(widget: &gtk::Widget, query: &SearchQuery) {
+    if query.is_empty() {
+        clear_search_highlight(widget);
+        return;
+    }
+    for_each_highlightable_widget(widget, &mut |widget| {
+        let Some(label) = widget.downcast_ref::<gtk::Label>() else {
+            return;
+        };
+        let text = label.label();
+        let ranges = highlight_ranges(&text, query);
+        if ranges.is_empty() {
+            restore_label_base(label);
+            return;
+        }
+        let base = ensure_label_base(label);
+        let attrs = base.unwrap_or_default();
+        let text_len = text.len();
+        for range in ranges {
+            if range.start >= range.end || range.end > text_len {
+                continue;
+            }
+            let mut attr = gtk::pango::AttrInt::new_weight(gtk::pango::Weight::Bold);
+            attr.set_start_index(range.start as u32);
+            attr.set_end_index(range.end as u32);
+            attrs.insert(attr);
+        }
+        label.set_attributes(Some(&attrs));
+    });
+}
+
+fn rebind_cell<T: glib::object::IsA<glib::Object>>(
+    cell: &gtk::ColumnViewCell,
+    use_expander: bool,
+    bind_cell: &BindCellFn<T>,
+    tooltip_text: Option<&TooltipFn<T>>,
+    searchable: bool,
+    query: &SearchQuery,
+) {
+    let content = content_widget(cell, use_expander);
+    if let Some(content) = &content {
+        clear_search_highlight(content);
+    }
+
+    let Some(raw_item) = cell.item() else {
+        return;
+    };
+    let (list_row, maybe_item) = extract_row::<T>(&raw_item);
+    let Some(item) = maybe_item else {
+        return;
+    };
+
+    if use_expander && let Some(expander) = cell.child().and_downcast::<gtk::TreeExpander>() {
+        expander.set_list_row(list_row.as_ref());
+    }
+
+    let Some(content) = content else {
+        return;
+    };
+    bind_cell(&content, &item);
+    if let Some(tooltip_fn) = tooltip_text {
+        let text = tooltip_fn(&item);
+        content.set_tooltip_text(Some(&text));
+    }
+    if searchable && !query.is_empty() {
+        apply_search_highlight(&content, query);
+    }
+}
+
 fn build_column_factory<T: glib::object::IsA<glib::Object>>(
     use_expander: bool,
     cell_name: String,
     make_cell: MakeCellFn,
     bind_cell: BindCellFn<T>,
     tooltip_text: Option<TooltipFn<T>>,
+    searchable: bool,
+    search_state: Rc<SearchState>,
 ) -> gtk::SignalListItemFactory {
     let factory = gtk::SignalListItemFactory::new();
+    let bind_cell: Rc<BindCellFn<T>> = Rc::new(bind_cell);
+    let tooltip_text: Option<Rc<TooltipFn<T>>> = tooltip_text.map(Rc::new);
 
     factory.connect_setup(move |_, obj| {
         let Some(cell) = obj.downcast_ref::<gtk::ColumnViewCell>() else {
@@ -914,35 +1254,31 @@ fn build_column_factory<T: glib::object::IsA<glib::Object>>(
         }
     });
 
-    factory.connect_bind(move |_, obj| {
-        let Some(cell) = obj.downcast_ref::<gtk::ColumnViewCell>() else {
-            return;
-        };
-        let Some(raw_item) = cell.item() else {
-            return;
-        };
-        let (list_row, maybe_item) = extract_row::<T>(&raw_item);
-        let Some(item) = maybe_item else {
-            return;
-        };
+    let refresh: CellRefreshFn = {
+        let bind_cell = Rc::clone(&bind_cell);
+        let tooltip_text = tooltip_text.clone();
+        Rc::new(move |cell: &gtk::ColumnViewCell, query: &SearchQuery| {
+            rebind_cell(
+                cell,
+                use_expander,
+                bind_cell.as_ref(),
+                tooltip_text.as_deref(),
+                searchable,
+                query,
+            );
+        })
+    };
 
-        if use_expander {
-            if let Some(expander) = cell.child().and_downcast::<gtk::TreeExpander>() {
-                expander.set_list_row(list_row.as_ref());
-                if let Some(inner) = expander.child() {
-                    bind_cell(&inner, &item);
-                    if let Some(tooltip_fn) = &tooltip_text {
-                        let text = tooltip_fn(&item);
-                        inner.set_tooltip_text(Some(&text));
-                    }
-                }
-            }
-        } else if let Some(content) = cell.child() {
-            bind_cell(&content, &item);
-            if let Some(tooltip_fn) = &tooltip_text {
-                let text = tooltip_fn(&item);
-                content.set_tooltip_text(Some(&text));
-            }
+    factory.connect_bind({
+        let refresh = Rc::clone(&refresh);
+        let search_state = Rc::clone(&search_state);
+        move |_, obj| {
+            let Some(cell) = obj.downcast_ref::<gtk::ColumnViewCell>() else {
+                return;
+            };
+            let query = search_state.query();
+            refresh(cell, &query);
+            search_state.register_cell(cell, Rc::clone(&refresh));
         }
     });
 
@@ -950,6 +1286,10 @@ fn build_column_factory<T: glib::object::IsA<glib::Object>>(
         let Some(cell) = obj.downcast_ref::<gtk::ColumnViewCell>() else {
             return;
         };
+        search_state.unregister_cell(cell);
+        if let Some(content) = content_widget(cell, use_expander) {
+            clear_search_highlight(&content);
+        }
         if use_expander {
             if let Some(expander) = cell.child().and_downcast::<gtk::TreeExpander>() {
                 if let Some(link) = expander.child().and_downcast::<crate::spec::LinkCell>() {

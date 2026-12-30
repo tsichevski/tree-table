@@ -378,6 +378,94 @@ The demo follows this model: its ``INITIAL_WIDTHS`` table gives all nine
 columns baselines summing to ~960 px against the 980 px window, so the
 table fills the pane on first show, and only ``last_accessed`` expands.
 
+Searching and Filtering
+-----------------------
+
+Add live filtering by declaring one or more searchable columns with
+``ColumnSpec::search_text``. The closure returns the plain searchable text of a
+row for that column; the column may still display a different label.
+
+.. code-block:: rust
+
+   use tree_table::ColumnSpec;
+
+   let name_column = ColumnSpec::new(
+       "name",
+       "Name",
+       make_cell,
+       |w, item: &NodeItem| {
+           if let Some(label) = w.downcast_ref::<gtk::Label>() {
+               label.set_label(&item.property::<String>("name"));
+           }
+       },
+       None,
+   )
+   .search_text(|item: &NodeItem| item.property::<String>("name"));
+
+   let notes_column = ColumnSpec::new(
+       "notes",
+       "Notes",
+       make_cell,
+       bind_notes,
+       None,
+   )
+   .search_text(|item: &NodeItem| item.property::<String>("notes"))
+   .default_visible(false);
+
+Columns without ``search_text`` are neither matched nor highlighted.
+Multiple searchable columns are OR-ed: a row matches when any searchable
+column contains the query as a **case-insensitive substring**. There is no
+multi-term, field, regex, or fuzzy syntax. Searchability is attached to the
+column spec, so hidden columns remain searchable.
+
+Control the query on ``TreeTable``:
+
+.. code-block:: rust
+
+   table.set_search("report"); // surrounding whitespace is trimmed
+   assert_eq!(table.search_query(), "report");
+   let matched = table.search_match_count();
+   table.clear_search();       // equivalent to set_search("") / whitespace-only
+
+- ``set_search(query)`` replaces the active query. Empty or whitespace-only
+  input clears search.
+- ``clear_search()`` clears the query and restores the unfiltered model.
+- ``search_query()`` returns the normalized (trimmed) active query, or ``""``
+  when search is inactive.
+- ``search_match_count()`` returns the number of rows that directly matched
+  before ancestor retention in tree mode (``0`` when search is inactive).
+
+``TableMode::Flat`` keeps only matching rows. In ``TableMode::Tree``, a
+matching descendant retains its ancestor rows, branches with no matching rows
+are hidden, and ancestors are automatically expanded so matches under
+collapsed branches become visible. Clearing search restores the rows and the
+pre-search expansion state: branches expanded by the user stay expanded, while
+branches opened only for search collapse again. Selection follows GTK's
+filtered model: visible selected rows keep their selection; rows hidden by the
+query are not specially preserved.
+
+Matched ranges are highlighted in bound cell ``gtk::Label`` widgets (including
+the inner label of ``ColumnSpec::link``) using a bold Pango attribute. The
+highlight is recomputed on query changes and cleared when search ends, and
+recycled cell widgets do not retain stale highlights. A searchable cell should
+contain a label showing the matched text for visual highlighting; cells
+without labels are still filtered correctly. To exclude a label or an entire
+subtree in a composite cell, for example a count badge or SKU prefix, mark it
+with ``ignore_search_highlight``:
+
+.. code-block:: rust
+
+   use tree_table::ignore_search_highlight;
+
+   ignore_search_highlight(prefix_label.upcast_ref());
+   // Or mark a container to exclude every descendant label:
+   ignore_search_highlight(badge_box.upcast_ref());
+
+Search state is transient: it is not stored in ``TableMemento`` and starts
+empty whenever a view is rebuilt. ``snapshot_memento`` / ``apply_memento``
+continue to work while a search is active, and clearing search reveals the
+full model again.
+
 Per-Instance Styling with ``TableStyle``
 ----------------------------------------
 
@@ -416,7 +504,7 @@ Testing
 
 .. code-block:: bash
 
-   # Pure-Rust unit tests (layout normalization & CSS rendering)
+   # Pure-Rust unit tests (layout normalization, CSS rendering, search helpers)
    cargo test --lib
 
    # Headless GTK 4 integration tests

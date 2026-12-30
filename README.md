@@ -22,11 +22,75 @@ GTK 4 deprecated `GtkTreeView` and `GtkTreeStore` in version 4.10 in favor of li
   - In `TableMode::Tree`, column `0` hosts `gtk::TreeExpander` and is locked against reordering, removal, and hiding (`PinnedColumn`).
   - In `TableMode::Flat`, column `0` is unlocked and can be moved or hidden like any other column.
 - **Per-cell tooltips**: Optional `tooltip_text` callback on `ColumnSpec` sets dynamic hover text whenever a cell binds a row.
+- **Live search/filtering**: Per-column `search_text` extractors narrow both flat and tree tables, retain and reveal tree ancestors, and highlight matched text in labels.
 - **Single and multi-row selection**: Choose `SelectionMode::Single` or `SelectionMode::Multi` via `TreeTable::with_selection` or `TreeTable::with_row_id`.
 - **Domain row-ID selection & branch expansion**: Configure a row-ID extractor (`with_row_id`) to query and restore selection (`selected_row_ids`, `select_row_id`, `select_row_ids`) and tree expansion (`expanded_row_ids`, `set_expanded_row_ids`) by stable domain IDs rather than volatile row indices.
 - **Full `serde` `TableMemento`**: Capture and restore column order, hidden columns, primary sort column/direction, expanded branches, selected domain row IDs, and horizontal/vertical scroll offsets (`snapshot_memento` / `apply_memento`).
 - **Per-instance runtime CSS styling (`TableStyle`)**: Adjust font size (`pt`), minimum row height (`px`), and vertical cell padding (`px`) per `TreeTable` instance without affecting other `ColumnView` widgets.
 - **Built-in column chooser (`build_column_picker`)**: Ready-made `gtk::Popover` for toggling column visibility and moving columns left/right.
+
+## Searching and Filtering
+
+Declare one or more searchable columns with `ColumnSpec::search_text`. The
+closure returns the plain text to match for a row; columns without
+`search_text` are neither matched nor highlighted. A row matches when **any**
+searchable column contains the query as a **case-insensitive substring** (OR
+across columns). Searchability belongs to the column spec, so a column hidden
+with `default_visible(false)` still participates in matching.
+
+```rust
+use gtk::prelude::*;
+use tree_table::{ColumnSpec, TreeTable};
+
+let columns = vec![
+    ColumnSpec::new(
+        "name",
+        "Name",
+        || gtk::Label::new(None).upcast(),
+        |w, item: &NodeItem| {
+            if let Some(label) = w.downcast_ref::<gtk::Label>() {
+                label.set_label(&item.name());
+            }
+        },
+        None,
+    )
+    .search_text(|item: &NodeItem| item.name()),
+    // ...more columns
+];
+
+let table = TreeTable::new(root, mode, columns);
+
+table.set_search("report");       // whitespace is trimmed
+assert_eq!(table.search_query(), "report");
+println!("matches: {}", table.search_match_count());
+table.clear_search();             // or table.set_search("   ");
+```
+
+In `TableMode::Tree`, a matching descendant keeps its ancestor rows visible,
+branches with no matching rows disappear, and ancestors are automatically
+expanded to reveal matches. Clearing search restores the rows and the
+expansion state that existed before search started (branches opened only for
+search collapse again; branches expanded by the user stay expanded).
+`search_match_count()` reports directly matching rows before ancestor
+retention.
+
+Matched ranges are highlighted inside bound cell `gtk::Label` widgets (including
+the inner label of `ColumnSpec::link`) with a bold Pango weight. A searchable
+column should therefore contain a label showing the matched text; cells
+without labels are still filtered correctly, just not visually highlighted.
+Composite cells can exclude a label or whole subtree from highlighting with
+`ignore_search_highlight(&widget)` (for example, count or SKU-prefix labels):
+
+```rust
+use tree_table::ignore_search_highlight;
+
+let badge = gtk::Label::new(Some("x2"));
+ignore_search_highlight(badge.upcast_ref());
+```
+
+Search is transient view state: it is not stored in `TableMemento` and starts
+empty whenever a view is rebuilt. `apply_memento` keeps working while search is
+active and clearing search reveals the full model again.
 
 ## Project Layout
 
@@ -41,6 +105,7 @@ tree-table/
 │   ├── model.rs       # Flat vs Tree model/sorter/selection pipeline
 │   ├── pin.rs         # Index-0 lock in Tree mode (order, removal, visibility)
 │   ├── picker.rs      # Column chooser popover
+│   ├── search.rs      # GTK-independent query normalization, matching, highlight ranges
 │   └── widget.rs      # TreeTable<T, Id, R> controller and layout normalization
 ├── examples/
 │   └── demo.rs        # Interactive Flat/Tree demo with mementos, tooltips, and style controls

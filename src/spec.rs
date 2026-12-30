@@ -161,6 +161,35 @@ impl LinkCell {
 /// Closure returning dynamic hover tooltip text for a row item `&T`.
 pub type TooltipFn<T> = Box<dyn Fn(&T) -> String + 'static>;
 
+/// Closure returning the searchable plain text of a row item `&T` for one
+/// column.
+///
+/// The returned text is matched case-insensitively as a substring and, for a
+/// column with a bound label, the matched ranges are highlighted in labels
+/// inside that column's bound cell. The text does not need to be identical to
+/// the displayed text, but for visible highlighting it should appear in a
+/// label (or descendant label) updated by [`ColumnSpec::bind_cell`].
+pub type SearchTextFn<T> = Box<dyn Fn(&T) -> String + 'static>;
+
+/// Widget CSS class used as a private marker for labels/subtrees excluded from
+/// automatic search highlighting.
+const IGNORE_SEARCH_HIGHLIGHT_CLASS: &str = "tree-table-ignore-search-highlight";
+
+/// Excludes a label (or subtree) in a composite cell from automatic search
+/// highlighting, for example count or SKU-prefix labels next to a category
+/// name.
+///
+/// Calling this on a container excludes its descendant labels as well. The
+/// column's text still participates in filtering as usual.
+pub fn ignore_search_highlight(widget: &gtk::Widget) {
+    widget.add_css_class(IGNORE_SEARCH_HIGHLIGHT_CLASS);
+}
+
+/// Returns whether `widget` is marked with [`ignore_search_highlight`].
+pub(crate) fn is_search_highlight_ignored(widget: &gtk::Widget) -> bool {
+    widget.has_css_class(IGNORE_SEARCH_HIGHLIGHT_CLASS)
+}
+
 /// Declarative specification for a single column in [`crate::TreeTable`].
 pub struct ColumnSpec<T: glib::object::IsA<glib::Object>, Id: ColumnId = String> {
     /// Stable caller-assigned identifier used in [`TableMemento`] and lookups.
@@ -182,6 +211,18 @@ pub struct ColumnSpec<T: glib::object::IsA<glib::Object>, Id: ColumnId = String>
     pub tooltip_text: Option<TooltipFn<T>>,
     /// Optional per-column sorter combined into `gtk::ColumnView::sorter()`.
     pub sorter: Option<gtk::Sorter>,
+    /// Optional closure returning the plain searchable text for a row.
+    ///
+    /// `None` means this column is neither matched nor highlighted. Searchable
+    /// columns are OR-ed together: a row matches when any searchable column's
+    /// text contains the active query. Searchability is attached to the column
+    /// spec, so hidden columns remain searchable.
+    ///
+    /// For visual highlighting, the column cell should contain a `gtk::Label`
+    /// (or descendant label, including inside `ColumnSpec::link`) whose text
+    /// contains the matched text. Cells without labels are still filtered
+    /// correctly, just without visible highlighting.
+    pub search_text: Option<SearchTextFn<T>>,
     /// Factory callback allocating an unbound widget for a cell slot.
     pub make_cell: MakeCellFn,
     /// Factory callback populating a cell widget from a bound `&T` item.
@@ -205,6 +246,7 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId> ColumnSpec<T, Id> {
             expand: false,
             initial_width: -1,
             sorter: None,
+            search_text: None,
             make_cell: Box::new(make_cell),
             bind_cell: Box::new(bind_cell),
             tooltip_text,
@@ -288,6 +330,18 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId> ColumnSpec<T, Id> {
     /// Attaches any `gtk::Sorter` subclass (such as `StringSorter` or `NumericSorter`).
     pub fn sorter(mut self, sorter: impl glib::object::IsA<gtk::Sorter>) -> Self {
         self.sorter = Some(sorter.upcast());
+        self
+    }
+
+    /// Marks this column as searchable and returns the plain text matched for
+    /// a row. May be called once per searchable column.
+    ///
+    /// The matched text is highlighted in `gtk::Label` widgets inside this
+    /// column's bound cell. Labels can opt out of highlighting with
+    /// [`ignore_search_highlight`]. Cells without labels are still filtered
+    /// correctly, just not visually highlighted.
+    pub fn search_text(mut self, f: impl Fn(&T) -> String + 'static) -> Self {
+        self.search_text = Some(Box::new(f));
         self
     }
 }
