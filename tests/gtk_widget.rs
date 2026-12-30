@@ -13,6 +13,11 @@
 //! harness = false
 //! ```
 //!
+//! The test binary re-executes itself under ``xvfb-run -a`` when Xvfb is
+//! available, so plain ``cargo test --test gtk_widget`` runs headlessly on a
+//! virtual display. If ``xvfb-run`` is unavailable, it falls back to the current
+//! ``DISPLAY``; explicit wrapping still works too:
+//!
 //! ```bash
 //! G_DEBUG=fatal-criticals xvfb-run -a cargo test --test gtk_widget
 //! ```
@@ -1550,7 +1555,40 @@ fn test_search_with_memento_apply_and_snapshot() {
     assert_eq!(table.search_query(), "");
 }
 
+/// Re-executes this test binary under a fresh Xvfb server when `xvfb-run` is
+/// available. The environment marker prevents infinite recursion; if Xvfb is
+/// not installed but a real `DISPLAY` exists, tests continue on that display.
+fn run_on_virtual_display() {
+    const WRAPPED_ENV: &str = "TREE_TABLE_TEST_IN_XVFB";
+    if std::env::var_os(WRAPPED_ENV).is_some() {
+        return;
+    }
+
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let result = std::process::Command::new("xvfb-run")
+        .arg("-a")
+        .arg(exe)
+        .args(std::env::args_os().skip(1))
+        .env(WRAPPED_ENV, "1")
+        .status();
+
+    match result {
+        Ok(status) => std::process::exit(status.code().unwrap_or(1)),
+        Err(err) => {
+            if std::env::var_os("DISPLAY").is_none() {
+                panic!(
+                    "GTK integration tests need a virtual display, but xvfb-run could not be started ({err}); install Xvfb or set DISPLAY"
+                );
+            }
+            eprintln!("warning: xvfb-run could not be started ({err}); using existing DISPLAY");
+        }
+    }
+}
+
 fn main() {
+    run_on_virtual_display();
     gtk::init().expect("GTK initialization failed (run under xvfb-run)");
     test_flat_vs_tree_extraction();
     test_per_level_tree_sorting();

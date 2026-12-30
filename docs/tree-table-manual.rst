@@ -507,5 +507,9 @@ Testing
    # Pure-Rust unit tests (layout normalization, CSS rendering, search helpers)
    cargo test --lib
 
-   # Headless GTK 4 integration tests
+   # Headless GTK 4 integration tests (automatically re-executed under
+   # ``xvfb-run -a`` when available)
+   cargo test --test gtk_widget
+
+   # Or force the virtual-display wrapper explicitly:
    G_DEBUG=fatal-criticals xvfb-run -a cargo test --test gtk_widget
