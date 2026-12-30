@@ -724,6 +724,85 @@ fn test_expand_no_horizontal_overflow_with_capped_labels() {
     win.close();
 }
 
+fn test_expanded_child_labels_not_ellipsized() {
+    // Regression: capping `max_width_chars` to the same small value as
+    // `width_chars` allocated expanded-row labels only that capped width,
+    // so long child names were ellipsized even in a wide column while their
+    // parents' short names fit. Leave `max_width_chars` unset and give the
+    // column an `initial_width` baseline instead.
+    let children = gio::ListStore::new::<TestNode>();
+    children.append(&TestNode::with_id(2, "a_very_long_child_item_name_that_exceeds_the_cap", None));
+    let root = gio::ListStore::new::<TestNode>();
+    root.append(&TestNode::with_id(1, "short_parent", Some(children)));
+
+    let specs: Vec<ColumnSpec<TestNode>> = vec![
+        ColumnSpec::new(
+            "name",
+            "Name",
+            || {
+                gtk::Label::builder()
+                    .width_chars(6)
+                    .ellipsize(gtk::pango::EllipsizeMode::End)
+                    .build()
+                    .upcast()
+            },
+            |w, node: &TestNode| {
+                if let Some(label) = w.downcast_ref::<gtk::Label>() {
+                    label.set_label(&node.name());
+                }
+            },
+            None,
+        )
+        .initial_width(180),
+    ];
+    let table = TreeTable::with_row_id(
+        root,
+        TableMode::Tree {
+            children: Box::new(|node: &TestNode| node.children().map(|s| s.upcast())),
+        },
+        SelectionMode::Single,
+        specs,
+        |node: &TestNode| node.id(),
+    );
+    let window = gtk::Window::builder()
+        .default_width(980)
+        .default_height(400)
+        .child(table.widget())
+        .build();
+    window.present();
+    drain_idle();
+
+    // Expand the parent branch, then wait for the child cell to realize.
+    let selection = table.selection().upcast_ref::<gio::ListModel>();
+    let first = model_item(selection, 0)
+        .and_downcast::<gtk::TreeListRow>()
+        .expect("row 0");
+    first.set_expanded(true);
+    assert!(
+        wait_until(
+            || labels_in(table.widget().upcast_ref::<gtk::Widget>())
+                .iter()
+                .any(|l| {
+                    l.label() == "a_very_long_child_item_name_that_exceeds_the_cap"
+                        && l.allocated_width() > 0
+                }),
+            std::time::Duration::from_secs(2),
+        ),
+        "expanded child label should be realized with an allocation"
+    );
+
+    let labels = labels_in(table.widget().upcast_ref::<gtk::Widget>());
+    let child = labels
+        .iter()
+        .find(|l| l.label() == "a_very_long_child_item_name_that_exceeds_the_cap")
+        .expect("child label present");
+    assert!(
+        !child.layout().is_ellipsized(),
+        "expanded child label should show its full text, not ellipsized"
+    );
+    window.close();
+}
+
 fn test_link_cell_grows_with_column_and_ellipsizes_when_narrow() {
     let root = gio::ListStore::new::<TestNode>();
     root.append(&TestNode::with_id(7, "target_item_with_a_long_name", None));
@@ -2101,6 +2180,7 @@ fn main() {
     test_table_width_expand_and_fixed();
     test_initial_widths_and_memento_roundtrip();
     test_expand_no_horizontal_overflow_with_capped_labels();
+    test_expanded_child_labels_not_ellipsized();
     test_link_cell_grows_with_column_and_ellipsizes_when_narrow();
     test_flat_search_and_hidden_searchable_column();
     test_tree_search_ancestors_expansion_and_restore();

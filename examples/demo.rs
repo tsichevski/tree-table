@@ -202,17 +202,18 @@ fn format_timestamp(unix_secs: i64) -> String {
 /// Cell label with a *small* `width_chars` (4–6 at the call sites).
 /// `width_chars` floors the column width, so large values (14–26) make the
 /// sum of column minimums exceed the window and force horizontal scrolling
-/// even in `TableWidth::Expand`. `max_width_chars` caps the label's natural
-/// width to the same value: without it the column floors at the longest cell
-/// text and `expand` only distributes surplus space, so the table still
-/// overflows. Columns still grow to fill the pane; overflowing text
-/// ellipsizes instead.
+/// even in `TableWidth::Expand`. Do *not* cap `max_width_chars` to the same
+/// value: the label is then allocated only that capped natural width
+/// regardless of the column's `initial_width`, so any longer cell text —
+/// e.g. a file name in an expanded row, while its parent's short name fits
+/// the cap — is ellipsized even in a wide column. Leaving it unset lets
+/// the natural width follow the text and the `initial_width` baseline (with
+/// `expand` distributing surplus space) keep the table in the pane.
 fn make_label(xalign: f32, width_chars: i32) -> gtk::Widget {
     let clamped = width_chars.clamp(4, 8);
     gtk::Label::builder()
         .xalign(xalign)
         .width_chars(clamped)
-        .max_width_chars(clamped)
         .ellipsize(gtk::pango::EllipsizeMode::End)
         .build()
         .upcast()

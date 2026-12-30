@@ -342,15 +342,14 @@ stretches across the pane.
 Cell ``gtk::Label`` minimums matter: ``width_chars`` floors a column's
 width, so keep it small (``4..=8``; ``ColumnSpec::link`` clamps to this
 range) or the sum of column minimums exceeds the window and forces
-horizontal scrolling even in ``Expand`` mode. For ordinary cell labels,
-``width_chars`` alone is not enough — a column's natural width still follows
-the longest cell text, and ``expand`` only distributes surplus space. Set
-``max_width_chars`` to the same clamped value so the label's natural width is
-capped and columns can shrink to fit the pane (overflowing text ellipsizes
-instead). ``ColumnSpec::link`` is different: its label leaves
-``max_width_chars`` unset so the natural width follows the link text — a wide
-column shows the full link text while a narrow column uses ``width_chars`` as
-its minimum and ellipsizes the overflow.
+horizontal scrolling even in ``Expand`` mode. For ordinary cell labels, leave ``max_width_chars`` unset (as
+``ColumnSpec::link`` does): the natural width then follows the cell text,
+and an ``initial_width`` baseline plus the expander column's surplus
+distribution keeps the table in the pane. Capping ``max_width_chars`` to the
+same clamped value as ``width_chars`` instead allocates the label only that
+capped natural width regardless of the column's width, so longer text —
+typically the file names revealed in expanded rows, while their parents'
+short names fit the cap — is ellipsized even in a wide column.
 
 .. code-block:: rust
 
