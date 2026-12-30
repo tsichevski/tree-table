@@ -12,7 +12,7 @@ A unified, configurable table and tree-table widget for Rust and GTK 4 (`gtk4 = 
 
 ![Column picker popover](docs/images/demo-picker.png)
 
-*Built-in column chooser (`build_column_picker`) for toggling visibility and reordering columns.*
+*Built-in column chooser (`build_column_picker`) in Flat Mode: toggle column visibility and reorder columns with the arrow buttons.*
 
 ## Why This Crate Exists
 

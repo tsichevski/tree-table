@@ -17,7 +17,7 @@ flat table (``TableMode::Flat``) or an expandable hierarchy
    :width: 100%
 
 .. image:: images/demo-picker.png
-   :alt: Built-in column chooser popover showing visibility toggles and column ordering buttons
+   :alt: Built-in column chooser popover in Flat Mode showing visibility toggles and enabled column ordering buttons
    :width: 100%
 
 Dependencies & Setup
