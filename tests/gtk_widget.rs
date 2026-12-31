@@ -608,6 +608,61 @@ fn test_row_id_selection_and_memento_roundtrip() {
     assert!(restored_v, "vadjustment should restore to 24.0");
 }
 
+fn test_single_selection_tree_memento_restore_and_clear() {
+    let children = gio::ListStore::new::<TestNode>();
+    children.append(&TestNode::with_id(10, "child_a", None));
+    children.append(&TestNode::with_id(11, "child_b", None));
+    let root = gio::ListStore::new::<TestNode>();
+    root.append(&TestNode::with_id(1, "branch", Some(children)));
+    root.append(&TestNode::with_id(2, "leaf", None));
+
+    let make_tree = || {
+        TreeTable::with_row_id(
+            root.clone(),
+            TableMode::Tree {
+                children: Box::new(|node: &TestNode| node.children().map(|s| s.upcast())),
+            },
+            SelectionMode::Single,
+            make_specs(),
+            |node: &TestNode| node.id(),
+        )
+    };
+
+    let source = make_tree();
+    assert!(
+        source.selected_row_ids().is_empty(),
+        "single selection should start empty"
+    );
+    source.set_expanded_row_ids(&[1]);
+    assert!(source.select_row_id(&11));
+    assert_eq!(source.selected_row_ids(), vec![11]);
+
+    // `select_row_ids` must drive SingleSelection through `select_item`:
+    // GtkSingleSelection does not implement `set_selection`.
+    assert_eq!(source.select_row_ids(&[10]), 1);
+    assert_eq!(source.selected_row_ids(), vec![10]);
+
+    let memento = source.snapshot_memento();
+    assert_eq!(memento.expanded_rows, vec![1]);
+    assert_eq!(memento.selected_rows, vec![10]);
+
+    let restored = make_tree();
+    restored.apply_memento(&memento);
+    assert_eq!(restored.expanded_row_ids(), vec![1]);
+    assert_eq!(restored.selected_row_ids(), vec![10]);
+
+    // An empty selection in a memento clears a SingleSelection.
+    let mut empty = memento.clone();
+    empty.selected_rows.clear();
+    restored.apply_memento(&empty);
+    assert!(restored.selected_row_ids().is_empty());
+
+    // Missing IDs clear as documented.
+    assert!(restored.select_row_id(&10));
+    assert!(!restored.select_row_id(&999));
+    assert!(restored.selected_row_ids().is_empty());
+}
+
 fn test_scroll_restore_clamps_to_allocated_page() {
     // Regression: restoring a large `hadjustment` before allocation used to
     // set the value to the full content width (1575.0) because `page_size`
@@ -2411,6 +2466,7 @@ fn main() {
     test_flat_column_zero_unlocked_and_multi_selection();
     test_live_store_mutations_and_empty_branches();
     test_row_id_selection_and_memento_roundtrip();
+    test_single_selection_tree_memento_restore_and_clear();
     test_scroll_restore_clamps_to_allocated_page();
     test_row_activation_and_link_column();
     test_table_width_expand_and_fixed();

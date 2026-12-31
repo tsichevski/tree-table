@@ -87,6 +87,28 @@ pub(crate) struct LazyTreeHooks<T: glib::object::IsA<glib::Object>> {
     pub loaded_stores: Rc<RefCell<HashMap<usize, glib::WeakRef<gio::ListStore>>>>,
 }
 
+/// Builds the selection model for `model`.
+///
+/// `GtkSingleSelection` seeds itself with row 0 by default and refuses to
+/// clear the selection unless `autoselect` is off and `can_unselect` is on.
+/// Both are required so programmatic selection (memento restore, row-ID
+/// helpers, empty mementos) is authoritative instead of the widget's default.
+pub(crate) fn make_selection_model(
+    model: gio::ListModel,
+    selection_mode: SelectionMode,
+) -> gtk::SelectionModel {
+    match selection_mode {
+        SelectionMode::Single => {
+            let selection = gtk::SingleSelection::new(None::<gio::ListModel>);
+            selection.set_autoselect(false);
+            selection.set_can_unselect(true);
+            selection.set_model(Some(&model));
+            selection.upcast()
+        }
+        SelectionMode::Multi => gtk::MultiSelection::new(Some(model)).upcast(),
+    }
+}
+
 /// Internal model pipeline constructor used by [`crate::TreeTable`] with a
 /// shared search state.
 pub(crate) fn bind_model_with_search(
@@ -124,10 +146,7 @@ pub(crate) fn bind_model_with_search(
         gtk::SortListModel::new(Some(filtered_root), view.sorter())
     };
 
-    let selection: gtk::SelectionModel = match selection_mode {
-        SelectionMode::Single => gtk::SingleSelection::new(Some(sort_model)).upcast(),
-        SelectionMode::Multi => gtk::MultiSelection::new(Some(sort_model)).upcast(),
-    };
+    let selection = make_selection_model(sort_model.upcast(), selection_mode);
 
     view.set_model(Some(&selection));
     selection
@@ -192,10 +211,7 @@ pub(crate) fn bind_lazy_tree_with_search<T: glib::object::IsA<glib::Object>>(
     let row_sorter = gtk::TreeListRowSorter::new(view.sorter());
     let sort_model = gtk::SortListModel::new(Some(tree_model), Some(row_sorter));
 
-    let selection: gtk::SelectionModel = match selection_mode {
-        SelectionMode::Single => gtk::SingleSelection::new(Some(sort_model)).upcast(),
-        SelectionMode::Multi => gtk::MultiSelection::new(Some(sort_model)).upcast(),
-    };
+    let selection = make_selection_model(sort_model.upcast(), selection_mode);
 
     view.set_model(Some(&selection));
     selection
@@ -225,10 +241,7 @@ pub fn bind_model<T: glib::object::IsA<glib::Object>>(
             let model =
                 VirtualListModel::new(total_items, chunk_size, max_cached_chunks, load_chunk);
             let list_model: gio::ListModel = model.upcast();
-            let selection: gtk::SelectionModel = match selection_mode {
-                SelectionMode::Single => gtk::SingleSelection::new(Some(list_model)).upcast(),
-                SelectionMode::Multi => gtk::MultiSelection::new(Some(list_model)).upcast(),
-            };
+            let selection = make_selection_model(list_model, selection_mode);
             view.set_model(Some(&selection));
             selection
         }

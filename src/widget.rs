@@ -1195,10 +1195,7 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> TreeTable<T, Id
             ),
             Pipeline::LazyFlat(model) => {
                 let list_model: gio::ListModel = model.clone().upcast();
-                let selection: gtk::SelectionModel = match selection_mode {
-                    SelectionMode::Single => gtk::SingleSelection::new(Some(list_model)).upcast(),
-                    SelectionMode::Multi => gtk::MultiSelection::new(Some(list_model)).upcast(),
-                };
+                let selection = crate::model::make_selection_model(list_model, selection_mode);
                 view.set_model(Some(&selection));
                 (selection, Some(model), None)
             }
@@ -1660,7 +1657,7 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> TreeTable<T, Id
             mask.add_range(0, n);
         }
 
-        let mut matched = 0;
+        let mut matched_positions = Vec::new();
         if !wanted.is_empty() {
             for pos in 0..n {
                 let Some(obj) = gio::prelude::ListModelExt::item(list, pos) else {
@@ -1670,13 +1667,25 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> TreeTable<T, Id
                     && wanted.contains(&extract_id(&item))
                 {
                     selected.add(pos);
-                    matched += 1;
+                    matched_positions.push(pos);
                 }
             }
         }
 
-        self.inner.selection.set_selection(&selected, &mask);
-        matched
+        if !self.inner.selection.set_selection(&selected, &mask) {
+            // `GtkSingleSelection` does not implement `set_selection`; drive
+            // it through `select_item` (keeping the first visible match) or
+            // clear it when nothing matched.
+            match matched_positions.first().copied() {
+                Some(pos) => {
+                    self.inner.selection.select_item(pos, true);
+                }
+                None => {
+                    self.inner.selection.unselect_all();
+                }
+            }
+        }
+        matched_positions.len()
     }
 
     /// Returns the domain row IDs of all currently expanded tree branch rows
