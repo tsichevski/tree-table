@@ -1,5 +1,11 @@
 //! Interactive GTK 4 demo application showcasing `gtk4-tree-table`.
 //!
+//! The demo exercises all four table modes (eager `Tree`/`Flat` and lazy
+//! `LazyTree`/`LazyFlat`), live incremental search with highlighting,
+//! domain row-ID selection and branch expansion, memento save/restore,
+//! per-instance styling, width policies, context menus, and a status bar
+//! showing the live `DemoItem` count plus table build time.
+//!
 //! Run with:
 //! ```bash
 //! G_DEBUG=fatal-criticals cargo run --example demo
@@ -22,21 +28,35 @@ use gtk4_tree_table::{
 /// tree collapse / virtual paging dropping materialized items in real time.
 static LIVE_DEMO_ITEMS: AtomicUsize = AtomicUsize::new(0);
 
+/// GObject subclass storage for the demo's row item type.
 mod imp {
     use super::*;
 
+    /// Interior-mutable fields backing a [`super::DemoItem`].
     #[derive(Default)]
     pub struct DemoItem {
+        /// Stable domain row ID used by selection and expansion APIs.
         pub id: Cell<u64>,
+        /// Display name shown in the Name column.
         pub name: RefCell<String>,
+        /// Row type/category shown in the Type column.
         pub kind: RefCell<String>,
+        /// Byte size rendered in the Size column.
         pub size: Cell<u64>,
+        /// Last-modified Unix timestamp in seconds.
         pub modified: Cell<i64>,
+        /// Longer notes text, hidden by default but searchable.
         pub notes: RefCell<String>,
+        /// Author name shown as a link column.
         pub author: RefCell<String>,
+        /// Priority label (`High`, `Medium`, `Low`).
         pub priority: RefCell<String>,
+        /// Workflow status label (`Active`, `Review`, `Done`, ...).
         pub status: RefCell<String>,
+        /// Last-accessed Unix timestamp in seconds.
         pub last_accessed: Cell<i64>,
+        /// Eager child rows for `TableMode::Tree`; `None` for leaves and lazy
+        /// rows whose children are supplied by load callbacks.
         pub children: RefCell<Option<gio::ListStore>>,
     }
 
@@ -117,10 +137,16 @@ mod imp {
 }
 
 glib::wrapper! {
+    /// Row item displayed by the demo table.
+    ///
+    /// Exposes every displayed column as a GObject property so column sorters
+    /// can use `gtk::PropertyExpression`, and can optionally carry an eager
+    /// child `gio::ListStore` for `TableMode::Tree`.
     pub struct DemoItem(ObjectSubclass<imp::DemoItem>);
 }
 
 impl DemoItem {
+    /// Builds a row item with all displayed fields and optional eager children.
     #[allow(clippy::too_many_arguments)]
     fn new(
         id: u64,
@@ -151,51 +177,63 @@ impl DemoItem {
         obj
     }
 
+    /// Returns the stable domain row ID.
     fn id(&self) -> u64 {
         self.property("id")
     }
 
+    /// Returns the display name.
     fn name(&self) -> String {
         self.property("name")
     }
 
+    /// Returns the row type/category.
     fn kind(&self) -> String {
         self.property("kind")
     }
 
+    /// Returns the row size in bytes.
     fn size(&self) -> u64 {
         self.property("size")
     }
 
+    /// Returns the last-modified Unix timestamp in seconds.
     fn modified(&self) -> i64 {
         self.property("modified")
     }
 
+    /// Returns the longer notes text.
     fn notes(&self) -> String {
         self.property("notes")
     }
 
+    /// Returns the author name.
     fn author(&self) -> String {
         self.property("author")
     }
 
+    /// Returns the priority label.
     fn priority(&self) -> String {
         self.property("priority")
     }
 
+    /// Returns the workflow status label.
     fn status(&self) -> String {
         self.property("status")
     }
 
+    /// Returns the last-accessed Unix timestamp in seconds.
     fn last_accessed(&self) -> i64 {
         self.property("last-accessed")
     }
 
+    /// Returns the eager child store, if this row is a branch in eager tree mode.
     fn children(&self) -> Option<gio::ListStore> {
         self.imp().children.borrow().clone()
     }
 }
 
+/// Formats a byte count as `B`, `KiB`, or `MiB` (one decimal for binary units).
 fn format_bytes(bytes: u64) -> String {
     const KIB: u64 = 1024;
     const MIB: u64 = 1024 * KIB;
@@ -208,6 +246,8 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
+/// Formats a Unix timestamp as local `YYYY-MM-DD HH:MM`, or an em dash when
+/// the timestamp cannot be converted.
 fn format_timestamp(unix_secs: i64) -> String {
     glib::DateTime::from_unix_local(unix_secs)
         .and_then(|dt| dt.format("%Y-%m-%d %H:%M"))
@@ -235,24 +275,31 @@ fn make_label(xalign: f32, width_chars: i32) -> gtk::Widget {
         .upcast()
 }
 
+/// Creates an ascending string sorter over the `DemoItem` property `prop`.
 fn string_sorter(prop: &str) -> gtk::StringSorter {
     let expr = gtk::PropertyExpression::new(DemoItem::static_type(), gtk::Expression::NONE, prop);
     gtk::StringSorter::new(Some(expr))
 }
 
+/// Creates an ascending numeric sorter over the `DemoItem` property `prop`.
 fn numeric_sorter(prop: &str) -> gtk::NumericSorter {
     let expr = gtk::PropertyExpression::new(DemoItem::static_type(), gtk::Expression::NONE, prop);
     gtk::NumericSorter::new(Some(expr))
 }
 
+/// Sets a status label's text and mirrors it into its tooltip so truncated
+/// messages remain readable on hover.
 fn set_status_text(status: &gtk::Label, text: &str) {
     status.set_label(text);
     status.set_tooltip_text(Some(text));
 }
 
+/// Placeholder summary shown in the search bar while no query is active.
 const SEARCH_HINT: &str =
     "Incremental search: try \"pipeline\" (hidden Notes), \"rs\", or \"alice\"";
 
+/// Updates the search summary label with the active query and direct match
+/// count, or restores [`SEARCH_HINT`] when search is cleared.
 fn update_search_summary(search_status: &gtk::Label, table: &TreeTable<DemoItem, String, u64>) {
     let query = table.search_query();
     if query.is_empty() {
@@ -287,6 +334,8 @@ const INITIAL_WIDTHS: &[(&str, i32)] = &[
     ("last_accessed", 130),
 ];
 
+/// Looks up the initial pixel width for column `id`, or `-1` (auto-size)
+/// when the column has no baseline.
 fn initial_width(id: &str) -> i32 {
     INITIAL_WIDTHS
         .iter()
@@ -295,6 +344,9 @@ fn initial_width(id: &str) -> i32 {
         .unwrap_or(-1)
 }
 
+/// Builds the demo's column specifications with sorters, tooltips, search
+/// extractors, initial widths, and the author link that reports clicks to
+/// `status`.
 fn demo_columns(status: &gtk::Label) -> Vec<ColumnSpec<DemoItem>> {
     let status_for_author = status.clone();
     vec![
@@ -438,6 +490,8 @@ fn demo_columns(status: &gtk::Label) -> Vec<ColumnSpec<DemoItem>> {
     ]
 }
 
+/// Builds the small eager sample tree (`src`/`docs` folders and files) used by
+/// `TableMode::Tree` and `TableMode::Flat`.
 fn build_demo_store() -> gio::ListStore {
     let root = gio::ListStore::new::<DemoItem>();
 
@@ -595,6 +649,7 @@ fn build_demo_store() -> gio::ListStore {
 /// Collects every node from `root` and all nested `children` stores in pre-order
 /// so `TableMode::Flat` displays the entire tree dataset.
 fn flatten_store(root: &gio::ListStore) -> gio::ListStore {
+    /// Depth-first helper appending every item under `source` to `out`.
     fn visit(source: &gio::ListStore, out: &gio::ListStore) {
         for pos in 0..gio::prelude::ListModelExt::n_items(source) {
             let Some(obj) = gio::prelude::ListModelExt::item(source, pos) else {
@@ -682,31 +737,52 @@ fn apply_width_policy(
 
 // --- Lazy procedural dataset ----------------------------------------------
 
+/// Number of virtual rows reported by the demo's `LazyFlat` table.
 const LAZY_FLAT_TOTAL_ITEMS: u32 = 50_000;
+/// Rows fetched per page by the demo's `LazyFlat` loader.
 const LAZY_FLAT_CHUNK_SIZE: u32 = 128;
+/// Maximum number of `LazyFlat` pages retained in the LRU cache.
 const LAZY_FLAT_MAX_CACHED_CHUNKS: usize = 6;
 
+/// Number of top-level regions in the `LazyTree` dataset.
 const LAZY_REGION_COUNT: u64 = 20;
+/// Projects loaded under each lazy region.
 const LAZY_PROJECTS_PER_REGION: u64 = 25;
+/// Modules loaded under each lazy project.
 const LAZY_MODULES_PER_PROJECT: u64 = 20;
+/// Files loaded under each lazy module.
 const LAZY_FILES_PER_MODULE: u64 = 5;
 
-/// Deterministic ID bases, chosen so every depth occupies a disjoint range:
+/// Base domain ID for project rows (`1_000..1_500`).
+///
+/// Deterministic ID bases keep every lazy-tree depth in a disjoint range so
+/// ids are stable across reloads and can be decoded back into path indices:
 /// regions `1..=20`, projects `1_000..1_500`, modules `100_000..110_000`,
 /// files `1_000_000..1_050_000`.
 const PROJECT_ID_BASE: u64 = 1_000;
+/// Base domain ID for module rows (`100_000..110_000`).
 const MODULE_ID_BASE: u64 = 100_000;
+/// Base domain ID for file rows (`1_000_000..1_050_000`).
 const FILE_ID_BASE: u64 = 1_000_000;
+/// Base domain ID for procedurally generated `LazyFlat` rows
+/// (`10_000_000 + row_index`).
 const LAZY_FLAT_ID_BASE: u64 = 10_000_000;
 
+/// Depth level of a procedurally generated `LazyTree` row.
 #[derive(Clone, Copy)]
 enum LazyTreeLevel {
+    /// Top-level region with child projects.
     Region,
+    /// Project under a region with child modules.
     Project,
+    /// Module under a project with child files.
     Module,
+    /// Leaf file under a module.
     File,
 }
 
+/// Creates a procedurally generated row with deterministic field values
+/// derived from `id`.
 fn make_procedural_item(id: u64, name: &str, kind: &str) -> DemoItem {
     const AUTHORS: [&str; 5] = ["Alice", "Bob", "Carol", "Dave", "Eve"];
     const PRIORITIES: [&str; 3] = ["High", "Medium", "Low"];
@@ -730,10 +806,12 @@ fn make_procedural_item(id: u64, name: &str, kind: &str) -> DemoItem {
     )
 }
 
+/// Creates the lazy-tree region row for `region` (zero-based index).
 fn lazy_region_item(region: u64) -> DemoItem {
     make_procedural_item(region + 1, &format!("Region {:02}", region + 1), "Region")
 }
 
+/// Creates the lazy-tree project row at `(region, project)` (zero-based).
 fn lazy_project_item(region: u64, project: u64) -> DemoItem {
     let id = PROJECT_ID_BASE + region * LAZY_PROJECTS_PER_REGION + project;
     make_procedural_item(
@@ -743,6 +821,7 @@ fn lazy_project_item(region: u64, project: u64) -> DemoItem {
     )
 }
 
+/// Creates the lazy-tree module row at `(region, project, module)` (zero-based).
 fn lazy_module_item(region: u64, project: u64, module: u64) -> DemoItem {
     let id = MODULE_ID_BASE
         + (region * LAZY_PROJECTS_PER_REGION + project) * LAZY_MODULES_PER_PROJECT
@@ -759,6 +838,8 @@ fn lazy_module_item(region: u64, project: u64, module: u64) -> DemoItem {
     )
 }
 
+/// Creates the lazy-tree file leaf at `(region, project, module, file)`
+/// (zero-based).
 fn lazy_file_item(region: u64, project: u64, module: u64, file: u64) -> DemoItem {
     let module_idx =
         (region * LAZY_PROJECTS_PER_REGION + project) * LAZY_MODULES_PER_PROJECT + module;
@@ -776,6 +857,7 @@ fn lazy_file_item(region: u64, project: u64, module: u64, file: u64) -> DemoItem
     )
 }
 
+/// Maps a row's `kind` to its lazy-tree depth, or `None` for eager rows.
 fn lazy_tree_level(item: &DemoItem) -> Option<LazyTreeLevel> {
     match item.kind().as_str() {
         "Region" => Some(LazyTreeLevel::Region),
@@ -786,6 +868,8 @@ fn lazy_tree_level(item: &DemoItem) -> Option<LazyTreeLevel> {
     }
 }
 
+/// `has_children` predicate for `LazyTree`: regions, projects, and modules are
+/// expandable; files are leaves.
 fn lazy_tree_has_children(item: &DemoItem) -> bool {
     matches!(
         lazy_tree_level(item),
@@ -793,6 +877,8 @@ fn lazy_tree_has_children(item: &DemoItem) -> bool {
     )
 }
 
+/// Decodes a module row's domain ID back into `(region, project, module)`
+/// indices, returning `None` for ids outside the dataset.
 fn lazy_tree_path_from_module(item: &DemoItem) -> Option<(u64, u64, u64)> {
     let idx = item.id().checked_sub(MODULE_ID_BASE)?;
     let project_idx = idx / LAZY_MODULES_PER_PROJECT;
@@ -803,6 +889,9 @@ fn lazy_tree_path_from_module(item: &DemoItem) -> Option<(u64, u64, u64)> {
         .then_some((region, project, module))
 }
 
+/// Materializes the immediate children of a lazy-tree row when it is expanded:
+/// regions yield projects, projects yield modules, modules yield files, and
+/// files yield `None`.
 fn load_lazy_tree_children(item: &DemoItem) -> Option<gio::ListStore> {
     let store = gio::ListStore::new::<DemoItem>();
     match lazy_tree_level(item)? {
@@ -837,6 +926,8 @@ fn load_lazy_tree_children(item: &DemoItem) -> Option<gio::ListStore> {
     Some(store)
 }
 
+/// Builds the root store containing the 20 top-level regions; deeper levels are
+/// loaded on demand by [`load_lazy_tree_children`].
 fn build_lazy_tree_root() -> gio::ListStore {
     let root = gio::ListStore::new::<DemoItem>();
     for region in 0..LAZY_REGION_COUNT {
@@ -845,6 +936,8 @@ fn build_lazy_tree_root() -> gio::ListStore {
     root
 }
 
+/// Generates up to `limit` virtual rows starting at `offset` for `LazyFlat`,
+/// clamped to [`LAZY_FLAT_TOTAL_ITEMS`].
 fn load_lazy_flat_chunk(offset: u32, limit: u32) -> Vec<DemoItem> {
     let end = offset.saturating_add(limit).min(LAZY_FLAT_TOTAL_ITEMS);
     (offset..end)
@@ -858,6 +951,10 @@ fn load_lazy_flat_chunk(offset: u32, limit: u32) -> Vec<DemoItem> {
         .collect()
 }
 
+/// Builds a demo table for the selected mode combination.
+///
+/// `is_tree` chooses Tree vs Flat and `is_lazy` chooses lazy vs eager, covering
+/// all four [`TableMode`] variants.
 fn build_demo_table(
     is_tree: bool,
     is_lazy: bool,
@@ -916,6 +1013,8 @@ fn build_demo_table(
     table
 }
 
+/// Builds the demo window and wires its mode switches, search bar, style and
+/// width controls, memento buttons, table signals, and live status counters.
 fn build_ui(app: &gtk::Application) {
     let saved_memento: Rc<RefCell<Option<TableMemento<String, u64>>>> = Rc::new(RefCell::new(None));
     let current_style: Rc<RefCell<TableStyle>> = Rc::new(RefCell::new(TableStyle::default()));
@@ -1509,6 +1608,7 @@ fn build_ui(app: &gtk::Application) {
     }
 }
 
+/// Runs the GTK application.
 fn main() -> glib::ExitCode {
     let app = gtk::Application::builder()
         .application_id("org.example.TreeTableDemo")
