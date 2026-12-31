@@ -419,6 +419,9 @@ pub fn bind_model<T: glib::object::IsA<glib::Object>>(
         TableMode::Tree { children } => Some(Rc::new(move |obj: &glib::Object| {
             obj.downcast_ref::<T>().and_then(&children)
         })),
+        // Placeholder until Stage 3 wires the lazy pipeline.
+        TableMode::LazyFlat { .. } => None,
+        TableMode::LazyTree { .. } => todo!("Stage 3 wires TableMode::LazyTree"),
     };
     let state = Rc::new(SearchState::new(Vec::new(), children.clone()));
     bind_model_with_search(view, root, children, selection_mode, state)

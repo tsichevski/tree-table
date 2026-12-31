@@ -27,6 +27,7 @@
 pub use gtk::{gio, glib};
 
 pub mod model;
+pub(crate) mod virtual_model;
 pub mod picker;
 pub mod pin;
 pub mod search;

@@ -806,6 +806,9 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> TreeTable<T, Id
             TableMode::Tree { children } => Some(Rc::new(move |obj: &glib::Object| {
                 obj.downcast_ref::<T>().and_then(&children)
             })),
+            // Placeholder until Stage 3 wires the lazy pipeline.
+            TableMode::LazyFlat { .. } => None,
+            TableMode::LazyTree { .. } => todo!("Stage 3 wires TableMode::LazyTree"),
         };
         let is_tree = children_cb.is_some();
         let view = gtk::ColumnView::builder()
