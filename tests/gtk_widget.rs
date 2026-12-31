@@ -23,6 +23,7 @@
 //! ```
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::OnceLock;
 
@@ -2129,6 +2130,238 @@ fn test_context_menu_toggle_expand_via_popover() {
     win.close();
 }
 
+// --- Lazy loading (Stage 5) -----------------------------------------------
+
+fn test_lazy_tree_load_on_expand_and_drop_on_collapse() {
+    let load_calls = Rc::new(Cell::new(0usize));
+    let child_refs = Rc::new(RefCell::new(Vec::<glib::WeakRef<TestNode>>::new()));
+    let root = gio::ListStore::new::<TestNode>();
+    root.append(&TestNode::with_id(1, "branch", None));
+    root.append(&TestNode::with_id(2, "leaf", None));
+    let specs = vec![make_col("name", "Name", false)];
+    let table = TreeTable::with_row_id(
+        root.clone(),
+        TableMode::LazyTree {
+            has_children: Box::new(|node: &TestNode| node.id() == 1),
+            load_children: Box::new({
+                let load_calls = Rc::clone(&load_calls);
+                let child_refs = Rc::clone(&child_refs);
+                move |_node: &TestNode| {
+                    load_calls.set(load_calls.get() + 1);
+                    let store = gio::ListStore::new::<TestNode>();
+                    for (i, name) in [(10, "child_a"), (11, "child_b"), (12, "child_c")] {
+                        let child = TestNode::with_id(i, name, None);
+                        child_refs.borrow_mut().push(child.downgrade());
+                        store.append(&child);
+                    }
+                    Some(store.upcast())
+                }
+            }),
+            search_children: None,
+        },
+        SelectionMode::Single,
+        specs,
+        |node: &TestNode| node.id(),
+    );
+
+    assert_eq!(load_calls.get(), 0, "children must not be loaded eagerly");
+
+    assert_eq!(table.toggle_row_id_expanded(&1), Some(true));
+    assert_eq!(load_calls.get(), 1, "expansion materializes children once");
+    assert!(
+        child_refs.borrow().iter().all(|r| r.upgrade().is_some()),
+        "expanded branch holds its children"
+    );
+
+    assert_eq!(table.toggle_row_id_expanded(&1), Some(false));
+    // Spin the GLib main context so disposed rows reach zero references.
+    drain_idle();
+    assert!(
+        child_refs.borrow().iter().all(|r| r.upgrade().is_none()),
+        "collapsing must drop every child GObject"
+    );
+}
+
+fn test_lazy_tree_remembers_nested_expansion_ids() {
+    let load_calls = Rc::new(Cell::new(0usize));
+    let child_refs = Rc::new(RefCell::new(Vec::<glib::WeakRef<TestNode>>::new()));
+    let root = gio::ListStore::new::<TestNode>();
+    // root id=1 -> child id=10 -> grandchild id=100
+    root.append(&TestNode::with_id(1, "root_branch", None));
+    let specs = vec![make_col("name", "Name", false)];
+    let table = TreeTable::with_row_id(
+        root.clone(),
+        TableMode::LazyTree {
+            has_children: Box::new(|node: &TestNode| matches!(node.id(), 1 | 10)),
+            load_children: Box::new({
+                let load_calls = Rc::clone(&load_calls);
+                let child_refs = Rc::clone(&child_refs);
+                move |node: &TestNode| {
+                    load_calls.set(load_calls.get() + 1);
+                    let store = gio::ListStore::new::<TestNode>();
+                    let children: Vec<TestNode> = match node.id() {
+                        1 => vec![
+                            TestNode::with_id(10, "child_ten", None),
+                            TestNode::with_id(11, "child_eleven", None),
+                        ],
+                        10 => vec![TestNode::with_id(100, "grandchild_hundred", None)],
+                        _ => Vec::new(),
+                    };
+                    for child in children {
+                        child_refs.borrow_mut().push(child.downgrade());
+                        store.append(&child);
+                    }
+                    Some(store.upcast())
+                }
+            }),
+            search_children: None,
+        },
+        SelectionMode::Single,
+        specs,
+        |node: &TestNode| node.id(),
+    );
+
+    assert_eq!(table.toggle_row_id_expanded(&1), Some(true));
+    assert_eq!(table.toggle_row_id_expanded(&10), Some(true));
+    assert_eq!(load_calls.get(), 2);
+    let names = visible_names(&table);
+    assert!(
+        names.contains(&"grandchild_hundred".to_owned()),
+        "grandchild must be visible: {names:?}"
+    );
+    let mut expanded = table.expanded_row_ids();
+    expanded.sort_unstable();
+    assert_eq!(expanded, vec![1, 10]);
+
+    // Collapse the ancestor: everything is dropped from memory, the nested
+    // expansion ID stays remembered.
+    assert_eq!(table.toggle_row_id_expanded(&1), Some(false));
+    drain_idle();
+    assert!(
+        child_refs.borrow().iter().all(|r| r.upgrade().is_none()),
+        "nested children must be dropped on collapse"
+    );
+    assert_eq!(
+        table.expanded_row_ids(),
+        vec![10],
+        "nested id stays remembered, ancestor id forgotten"
+    );
+
+    // Re-expanding reloads the branch and cascades into the remembered nested branch.
+    assert_eq!(table.toggle_row_id_expanded(&1), Some(true));
+    drain_idle();
+    assert_eq!(
+        load_calls.get(),
+        4,
+        "re-expand reloads branch 1 and cascades into 10"
+    );
+    let names = visible_names(&table);
+    assert!(
+        names.contains(&"grandchild_hundred".to_owned()),
+        "cascade re-expands the nested branch: {names:?}"
+    );
+    let mut expanded = table.expanded_row_ids();
+    expanded.sort_unstable();
+    assert_eq!(expanded, vec![1, 10]);
+
+    // Memento round-trip: snapshot, reset expansion, apply.
+    let memento = table.snapshot_memento();
+    table.set_expanded_row_ids(&[]);
+    drain_idle();
+    assert!(!table.is_row_id_expanded(&1));
+    assert!(!table.is_row_id_expanded(&10));
+    assert!(table.expanded_row_ids().is_empty());
+    table.apply_memento(&memento);
+    drain_idle();
+    assert!(
+        table.is_row_id_expanded(&1),
+        "memento restores the root branch"
+    );
+    assert!(
+        table.is_row_id_expanded(&10),
+        "memento restores the nested branch"
+    );
+    let mut expanded = table.expanded_row_ids();
+    expanded.sort_unstable();
+    assert_eq!(expanded, vec![1, 10]);
+}
+
+fn test_lazy_flat_chunk_paging_and_eviction() {
+    let load_calls = Rc::new(Cell::new(0usize));
+    let page_refs = Rc::new(RefCell::new(HashMap::<u32, glib::WeakRef<TestNode>>::new()));
+    let flat = gio::ListStore::new::<TestNode>(); // unused by `LazyFlat`
+    let mode = TableMode::LazyFlat {
+        total_items: 500,
+        chunk_size: 16,
+        max_cached_chunks: 2,
+        load_chunk: Box::new({
+            let load_calls = Rc::clone(&load_calls);
+            let page_refs = Rc::clone(&page_refs);
+            move |offset, limit| {
+                load_calls.set(load_calls.get() + 1);
+                (offset..offset + limit)
+                    .map(|i| {
+                        let node = TestNode::with_id(i as u64, &format!("item_{i}"), None);
+                        page_refs.borrow_mut().insert(i, node.downgrade());
+                        node
+                    })
+                    .collect()
+            }
+        }),
+    };
+    let specs = vec![make_col("name", "Name", false)];
+    let table = TreeTable::new(flat, mode, specs);
+    let list = table.selection().upcast_ref::<gio::ListModel>();
+    assert_eq!(gio::prelude::ListModelExt::n_items(list), 500);
+
+    // `GtkColumnView` eagerly materializes the rows in its tracked range when
+    // the model is attached, so measure paging relative to that baseline.
+    let baseline = load_calls.get();
+
+    // Touch one item in each of pages 0 and 1; both stay cached.
+    let _ = model_item(list, 0).expect("item in page 0");
+    assert_eq!(load_calls.get() - baseline, 1, "page 0 loaded on demand");
+    let _ = model_item(list, 16).expect("item in page 1");
+    assert_eq!(load_calls.get() - baseline, 2, "page 1 loaded on demand");
+    {
+        let refs = page_refs.borrow();
+        for i in 0..32 {
+            assert!(
+                refs[&i].upgrade().is_some(),
+                "page {} item must be cached",
+                i / 16
+            );
+        }
+    }
+
+    // Touching page 2 evicts the least-recently-used page 0.
+    let _ = model_item(list, 32).expect("item in page 2");
+    assert_eq!(load_calls.get() - baseline, 3, "page 2 loaded on demand");
+    {
+        let refs = page_refs.borrow();
+        for i in 0..16 {
+            assert!(
+                refs[&i].upgrade().is_none(),
+                "page 0 item {i} must be evicted"
+            );
+        }
+        for i in 16..48 {
+            assert!(
+                refs[&i].upgrade().is_some(),
+                "page {} item must stay cached",
+                i / 16
+            );
+        }
+    }
+
+    // Resizing the virtual table and invalidating cached pages both keep the
+    // selection model in sync with the reported length.
+    table.set_virtual_len(750);
+    assert_eq!(gio::prelude::ListModelExt::n_items(list), 750);
+    table.invalidate_virtual_cache();
+    assert_eq!(gio::prelude::ListModelExt::n_items(list), 750);
+}
+
 /// Re-executes this test binary under a fresh Xvfb server when `xvfb-run` is
 /// available. The environment marker prevents infinite recursion. The child
 /// is forced onto the X11 backend (`GDK_BACKEND=x11`, `WAYLAND_DISPLAY`
@@ -2202,5 +2435,8 @@ fn main() {
     test_context_menu_toggle_expand_action();
     test_context_menu_toggle_expand_via_popover();
     test_context_menu_toggle_expand_via_model_button();
+    test_lazy_tree_load_on_expand_and_drop_on_collapse();
+    test_lazy_tree_remembers_nested_expansion_ids();
+    test_lazy_flat_chunk_paging_and_eviction();
     println!("gtk_widget integration tests passed");
 }
