@@ -29,6 +29,7 @@ GTK 4 deprecated `GtkTreeView` and `GtkTreeStore` in version 4.10 in favor of li
 ## Features
 
 - **Unified `Flat` and `Tree` modes**: Share identical `ColumnSpec<T, Id>` definitions across `TableMode::Flat` and `TableMode::Tree`.
+- **Lazy tree & paged flat data**: `TableMode::LazyTree` materializes branch children on expand and drops them on collapse; `TableMode::LazyFlat` pages through large virtual datasets with an LRU chunk cache and bounded memory.
 - **Generic column IDs (`Id: ColumnId = String`)**: Use `String` by default, or pass `u32`, `i32`, or a custom `Display` `enum`.
 - **Mode-scoped primary column (`index 0`)**:
   - In `TableMode::Tree`, column `0` hosts `gtk::TreeExpander` and is locked against reordering, removal, and hiding (`PinnedColumn`).
@@ -104,6 +105,64 @@ ignore_search_highlight(badge.upcast_ref());
 Search is transient view state: it is not stored in `TableMemento` and starts
 empty whenever a view is rebuilt. `apply_memento` keeps working while search is
 active and clearing search reveals the full model again.
+
+## Lazy Loading
+
+For large datasets, use one of the lazy modes instead of materializing every row up front.
+
+### Lazy Tree
+
+`TableMode::LazyTree` loads child rows only when a branch is expanded and drops them when it is collapsed:
+
+```rust
+use gtk::prelude::*;
+use gtk4_tree_table::{SelectionMode, TableMode, TreeTable};
+
+let mode = TableMode::LazyTree {
+    // O(1) predicate deciding whether a row shows an expander.
+    has_children: Box::new(|item: &NodeItem| item.has_children()),
+    // Called when the user expands a branch; returns its children model.
+    load_children: Box::new(|item: &NodeItem| item.load_children()),
+    // Optional traversal for live search over collapsed branches.
+    // `None` limits search to currently loaded rows.
+    search_children: None,
+};
+
+let table = TreeTable::with_row_id(
+    root,
+    mode,
+    SelectionMode::Single,
+    columns(),
+    |item: &NodeItem| item.id(),
+);
+```
+
+Pair lazy tree mode with `TreeTable::with_row_id`. Expansion state is remembered by domain row ID across collapse/re-expand cycles: `expanded_row_ids()` returns the remembered IDs (nested IDs stay remembered even while their parent branch is collapsed), and re-expanding a branch cascades into any nested branches that were previously expanded. `snapshot_memento()` / `apply_memento()` round-trip this state.
+
+Supply `search_children` when live search should traverse collapsed branches to match and reveal them; without it, search scans only root and already loaded rows.
+
+### Lazy Flat
+
+`TableMode::LazyFlat` reports a virtual row count and loads fixed-size chunks on demand:
+
+```rust
+use gtk::prelude::*;
+use gtk4_tree_table::{TableMode, TreeTable};
+
+let table = TreeTable::new(
+    gio::ListStore::new::<NodeItem>(), // unused by LazyFlat
+    TableMode::LazyFlat {
+        total_items: 50_000,
+        chunk_size: 128,
+        max_cached_chunks: 6,
+        // Called with (offset, limit), returns up to `limit` rows from `offset`.
+        load_chunk: Box::new(|offset, limit| fetch_rows(offset, limit)),
+    },
+    columns(),
+);
+```
+
+At most `max_cached_chunks` chunks are retained; loading another chunk evicts the least-recently-used chunk and drops its GObjects. `set_virtual_len(new_total)` updates the reported row count and clears cached pages; `invalidate_virtual_cache()` drops all cached pages and notifies the view. Both are no-ops outside `LazyFlat`. Client-side sorting and filtering are bypassed on virtual pages, so handle those in the loader/backend and refresh via these methods.
 
 ## Context Menus
 

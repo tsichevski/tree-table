@@ -4,9 +4,10 @@ gtk4-tree-table User Guide
 
 ``gtk4-tree-table`` provides a unified, configurable table and tree-table widget for
 ``gtk4-rs`` (``gtk4 = "0.11"``, feature ``v4_12`` or newer, Rust 2024 edition).
-It wraps ``gtk::ColumnView`` so the same column definitions can render either a
-flat table (``TableMode::Flat``) or an expandable hierarchy
-(``TableMode::Tree``).
+It wraps ``gtk::ColumnView`` so the same column definitions can render a flat
+table (``TableMode::Flat``), an expandable hierarchy (``TableMode::Tree``), or
+lazily materialized variants (``TableMode::LazyFlat`` and
+``TableMode::LazyTree``).
 
 .. image:: images/demo-tree.png
    :alt: Demo application in Tree Mode with an expanded row, sorted headers, and hyperlink cells
@@ -244,6 +245,100 @@ controlled by domain ID ``R`` regardless of active sort order or branch depth:
 
 For direct GObject access without row IDs, use ``selected_item(&self) -> Option<T>``
 and ``selected_items(&self) -> Vec<T>``.
+
+Lazy Loading: ``LazyTree`` and ``LazyFlat``
+-------------------------------------------
+
+Two lazy modes avoid materializing every row up front. ``TableMode::LazyFlat``
+pages through a large flat dataset with a bounded LRU cache, while
+``TableMode::LazyTree`` materializes a branch's children only when the branch is
+expanded and drops them again when it collapses.
+
+Lazy Tree
+^^^^^^^^^
+
+``TableMode::LazyTree`` has three callbacks:
+
+- ``has_children: HasChildrenFn<T>``: fast ``Fn(&T) -> bool`` predicate deciding
+  whether a row is an expandable branch (and gets an expander in column ``0``).
+- ``load_children: ChildrenFn<T>``: ``Fn(&T) -> Option<gio::ListModel>`` called
+  when the user expands a branch; return the children model, or ``None`` for a
+  leaf. The materialized children are dropped when the branch collapses.
+- ``search_children: Option<ChildrenFn<T>>``: optional child traversal used
+  *only* while live search is active so collapsed branches can be matched and
+  revealed. When ``None``, live search scans only the root and currently loaded
+  rows.
+
+.. code-block:: rust
+
+   use gtk4 as gtk;
+   use gtk::prelude::*;
+   use gtk4_tree_table::{SelectionMode, TableMode, TreeTable};
+
+   let table = TreeTable::with_row_id(
+       root,
+       TableMode::LazyTree {
+           has_children: Box::new(|item: &NodeItem| item.has_children()),
+           load_children: Box::new(|item: &NodeItem| item.load_children()),
+           search_children: None,
+       },
+       SelectionMode::Single,
+       columns(),
+       |item: &NodeItem| item.id(),
+   );
+
+Pair ``LazyTree`` with ``TreeTable::with_row_id`` so expansion state can be
+remembered by domain row ID. Nested branch IDs persist across collapse and
+re-expand cycles: ``expanded_row_ids()`` returns the remembered IDs (nested IDs
+remain remembered even while an ancestor is collapsed, and may not be in
+visible-row order), and re-expanding an ancestor reloads the branch and cascades
+into any remembered nested branches. ``set_expanded_row_ids(&ids)`` replaces
+the remembered expansion state, and ``TableMemento`` snapshots restore it via
+``apply_memento``.
+
+Lazy Flat
+^^^^^^^^^
+
+``TableMode::LazyFlat`` reports a virtual row count up front and loads
+fixed-size pages on demand:
+
+- ``total_items: u32``: number of virtual rows reported to GTK.
+- ``chunk_size: u32``: rows loaded per page.
+- ``max_cached_chunks: usize``: maximum number of pages retained in memory;
+  loading another page evicts the least-recently-used page and drops its
+  ``GObject``s.
+- ``load_chunk: LoadChunkFn<T>``: ``Fn(u32, u32) -> Vec<T>`` called with
+  ``(offset, limit)`` to fetch up to ``limit`` rows starting at ``offset``.
+
+.. code-block:: rust
+
+   use gtk4 as gtk;
+   use gtk::{gio, prelude::*};
+   use gtk4_tree_table::{TableMode, TreeTable};
+
+   let table = TreeTable::new(
+       gio::ListStore::new::<NodeItem>(), // unused by LazyFlat
+       TableMode::LazyFlat {
+           total_items: 50_000,
+           chunk_size: 128,
+           max_cached_chunks: 6,
+           load_chunk: Box::new(|offset, limit| fetch_rows(offset, limit)),
+       },
+       columns(),
+   );
+
+Two methods keep the virtual model in sync with backend changes (both are
+no-ops outside ``LazyFlat``):
+
+- ``set_virtual_len(total_items)``: updates the reported row count, drops all
+  cached pages, and notifies observers. ``selection().n_items()`` reflects the
+  new count.
+- ``invalidate_virtual_cache()``: drops all cached pages and emits a
+  whole-range change so the view reloads visible rows on demand.
+
+Client-side sorting and filtering are bypassed on virtual pages; perform those
+operations in the backend/loader and refresh the table via
+``invalidate_virtual_cache()`` / ``set_virtual_len()``.
 
 Row & Cell Context Menus
 ------------------------

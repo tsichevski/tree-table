@@ -8,12 +8,19 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use gtk::{gio, glib, prelude::*, subclass::prelude::*};
 use gtk4_tree_table::{
     ColumnSpec, ContextMenu, ContextMenuTarget, SelectionMode, TableMemento, TableMode, TableStyle,
     TableWidth, TreeTable, build_column_picker,
 };
+
+/// Number of live `DemoItem` GObjects across the whole process. Incremented in
+/// `constructed` and decremented in `dispose` so the status bar can show lazy
+/// tree collapse / virtual paging dropping materialized items in real time.
+static LIVE_DEMO_ITEMS: AtomicUsize = AtomicUsize::new(0);
 
 mod imp {
     use super::*;
@@ -40,6 +47,15 @@ mod imp {
     }
 
     impl ObjectImpl for DemoItem {
+        fn constructed(&self) {
+            self.parent_constructed();
+            LIVE_DEMO_ITEMS.fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn dispose(&self) {
+            LIVE_DEMO_ITEMS.fetch_sub(1, Ordering::Relaxed);
+        }
+
         fn properties() -> &'static [glib::ParamSpec] {
             static PROPERTIES: OnceLock<Vec<glib::ParamSpec>> = OnceLock::new();
             PROPERTIES.get_or_init(|| {
@@ -664,23 +680,228 @@ fn apply_width_policy(
     }
 }
 
+// --- Lazy procedural dataset ----------------------------------------------
+
+const LAZY_FLAT_TOTAL_ITEMS: u32 = 50_000;
+const LAZY_FLAT_CHUNK_SIZE: u32 = 128;
+const LAZY_FLAT_MAX_CACHED_CHUNKS: usize = 6;
+
+const LAZY_REGION_COUNT: u64 = 20;
+const LAZY_PROJECTS_PER_REGION: u64 = 25;
+const LAZY_MODULES_PER_PROJECT: u64 = 20;
+const LAZY_FILES_PER_MODULE: u64 = 5;
+
+/// Deterministic ID bases, chosen so every depth occupies a disjoint range:
+/// regions `1..=20`, projects `1_000..1_500`, modules `100_000..110_000`,
+/// files `1_000_000..1_050_000`.
+const PROJECT_ID_BASE: u64 = 1_000;
+const MODULE_ID_BASE: u64 = 100_000;
+const FILE_ID_BASE: u64 = 1_000_000;
+const LAZY_FLAT_ID_BASE: u64 = 10_000_000;
+
+#[derive(Clone, Copy)]
+enum LazyTreeLevel {
+    Region,
+    Project,
+    Module,
+    File,
+}
+
+fn make_procedural_item(id: u64, name: &str, kind: &str) -> DemoItem {
+    const AUTHORS: [&str; 5] = ["Alice", "Bob", "Carol", "Dave", "Eve"];
+    const PRIORITIES: [&str; 3] = ["High", "Medium", "Low"];
+    const STATUSES: [&str; 3] = ["Active", "Review", "Done"];
+
+    let idx = id as usize;
+    let size = 512 + (id % 4_096) * 17;
+    let modified = 1_736_000_000 + (id as i64 % 1_000_000) * 60;
+    DemoItem::new(
+        id,
+        name,
+        kind,
+        size,
+        modified,
+        &format!("Generated {kind} row {id}"),
+        AUTHORS[idx % AUTHORS.len()],
+        PRIORITIES[idx % PRIORITIES.len()],
+        STATUSES[idx % STATUSES.len()],
+        modified,
+        None,
+    )
+}
+
+fn lazy_region_item(region: u64) -> DemoItem {
+    make_procedural_item(region + 1, &format!("Region {:02}", region + 1), "Region")
+}
+
+fn lazy_project_item(region: u64, project: u64) -> DemoItem {
+    let id = PROJECT_ID_BASE + region * LAZY_PROJECTS_PER_REGION + project;
+    make_procedural_item(
+        id,
+        &format!("Project {:02}-{:02}", region + 1, project + 1),
+        "Project",
+    )
+}
+
+fn lazy_module_item(region: u64, project: u64, module: u64) -> DemoItem {
+    let id = MODULE_ID_BASE
+        + (region * LAZY_PROJECTS_PER_REGION + project) * LAZY_MODULES_PER_PROJECT
+        + module;
+    make_procedural_item(
+        id,
+        &format!(
+            "Module {:02}-{:02}-{:02}",
+            region + 1,
+            project + 1,
+            module + 1
+        ),
+        "Module",
+    )
+}
+
+fn lazy_file_item(region: u64, project: u64, module: u64, file: u64) -> DemoItem {
+    let module_idx =
+        (region * LAZY_PROJECTS_PER_REGION + project) * LAZY_MODULES_PER_PROJECT + module;
+    let id = FILE_ID_BASE + module_idx * LAZY_FILES_PER_MODULE + file;
+    make_procedural_item(
+        id,
+        &format!(
+            "File {:02}-{:02}-{:02}-{:02}.dat",
+            region + 1,
+            project + 1,
+            module + 1,
+            file + 1
+        ),
+        "File",
+    )
+}
+
+fn lazy_tree_level(item: &DemoItem) -> Option<LazyTreeLevel> {
+    match item.kind().as_str() {
+        "Region" => Some(LazyTreeLevel::Region),
+        "Project" => Some(LazyTreeLevel::Project),
+        "Module" => Some(LazyTreeLevel::Module),
+        "File" => Some(LazyTreeLevel::File),
+        _ => None,
+    }
+}
+
+fn lazy_tree_has_children(item: &DemoItem) -> bool {
+    matches!(
+        lazy_tree_level(item),
+        Some(LazyTreeLevel::Region | LazyTreeLevel::Project | LazyTreeLevel::Module)
+    )
+}
+
+fn lazy_tree_path_from_module(item: &DemoItem) -> Option<(u64, u64, u64)> {
+    let idx = item.id().checked_sub(MODULE_ID_BASE)?;
+    let project_idx = idx / LAZY_MODULES_PER_PROJECT;
+    let module = idx % LAZY_MODULES_PER_PROJECT;
+    let region = project_idx / LAZY_PROJECTS_PER_REGION;
+    let project = project_idx % LAZY_PROJECTS_PER_REGION;
+    (region < LAZY_REGION_COUNT && project < LAZY_PROJECTS_PER_REGION)
+        .then_some((region, project, module))
+}
+
+fn load_lazy_tree_children(item: &DemoItem) -> Option<gio::ListStore> {
+    let store = gio::ListStore::new::<DemoItem>();
+    match lazy_tree_level(item)? {
+        LazyTreeLevel::Region => {
+            let region = item.id().checked_sub(1)?;
+            if region >= LAZY_REGION_COUNT {
+                return None;
+            }
+            for project in 0..LAZY_PROJECTS_PER_REGION {
+                store.append(&lazy_project_item(region, project));
+            }
+        }
+        LazyTreeLevel::Project => {
+            let idx = item.id().checked_sub(PROJECT_ID_BASE)?;
+            let region = idx / LAZY_PROJECTS_PER_REGION;
+            let project = idx % LAZY_PROJECTS_PER_REGION;
+            if region >= LAZY_REGION_COUNT {
+                return None;
+            }
+            for module in 0..LAZY_MODULES_PER_PROJECT {
+                store.append(&lazy_module_item(region, project, module));
+            }
+        }
+        LazyTreeLevel::Module => {
+            let (region, project, module) = lazy_tree_path_from_module(item)?;
+            for file in 0..LAZY_FILES_PER_MODULE {
+                store.append(&lazy_file_item(region, project, module, file));
+            }
+        }
+        LazyTreeLevel::File => return None,
+    }
+    Some(store)
+}
+
+fn build_lazy_tree_root() -> gio::ListStore {
+    let root = gio::ListStore::new::<DemoItem>();
+    for region in 0..LAZY_REGION_COUNT {
+        root.append(&lazy_region_item(region));
+    }
+    root
+}
+
+fn load_lazy_flat_chunk(offset: u32, limit: u32) -> Vec<DemoItem> {
+    let end = offset.saturating_add(limit).min(LAZY_FLAT_TOTAL_ITEMS);
+    (offset..end)
+        .map(|i| {
+            make_procedural_item(
+                LAZY_FLAT_ID_BASE + i as u64,
+                &format!("Row {i:05}"),
+                "Lazy Row",
+            )
+        })
+        .collect()
+}
+
 fn build_demo_table(
     is_tree: bool,
+    is_lazy: bool,
     selection_mode: SelectionMode,
     style: &TableStyle,
     width: TableWidth,
     status: &gtk::Label,
 ) -> TreeTable<DemoItem, String, u64> {
-    let tree_root = build_demo_store();
-    let (store, mode) = if is_tree {
-        (
-            tree_root,
-            TableMode::Tree {
-                children: Box::new(|item: &DemoItem| item.children().map(|s| s.upcast())),
+    let (store, mode) = match (is_tree, is_lazy) {
+        (true, false) => {
+            let tree_root = build_demo_store();
+            (
+                tree_root,
+                TableMode::Tree {
+                    children: Box::new(|item: &DemoItem| item.children().map(|s| s.upcast())),
+                },
+            )
+        }
+        (false, false) => {
+            let tree_root = build_demo_store();
+            (flatten_store(&tree_root), TableMode::Flat)
+        }
+        (true, true) => (
+            build_lazy_tree_root(),
+            TableMode::LazyTree {
+                has_children: Box::new(lazy_tree_has_children),
+                load_children: Box::new(|item: &DemoItem| {
+                    load_lazy_tree_children(item).map(|s| s.upcast())
+                }),
+                // Search across loaded nodes only: generating collapsed
+                // subtrees on every keystroke would materialize all 50,000
+                // leaf files. Supply `Some(...)` here to search them too.
+                search_children: None,
             },
-        )
-    } else {
-        (flatten_store(&tree_root), TableMode::Flat)
+        ),
+        (false, true) => (
+            gio::ListStore::new::<DemoItem>(),
+            TableMode::LazyFlat {
+                total_items: LAZY_FLAT_TOTAL_ITEMS,
+                chunk_size: LAZY_FLAT_CHUNK_SIZE,
+                max_cached_chunks: LAZY_FLAT_MAX_CACHED_CHUNKS,
+                load_chunk: Box::new(load_lazy_flat_chunk),
+            },
+        ),
     };
 
     let table = TreeTable::with_row_id(
@@ -711,6 +932,29 @@ fn build_ui(app: &gtk::Application) {
         .margin_bottom(6)
         .build();
 
+    let build_ms: Rc<Cell<f64>> = Rc::new(Cell::new(0.0));
+    let stats_label = gtk::Label::builder()
+        .label("Live DemoItems: 0 | Build time: 0.00 ms")
+        .xalign(1.0)
+        .ellipsize(gtk::pango::EllipsizeMode::End)
+        .margin_start(8)
+        .margin_end(8)
+        .margin_top(4)
+        .margin_bottom(6)
+        .build();
+    let update_stats = {
+        let stats_label = stats_label.clone();
+        let build_ms = Rc::clone(&build_ms);
+        Rc::new(move || {
+            let live = LIVE_DEMO_ITEMS.load(Ordering::Relaxed);
+            let ms = build_ms.get();
+            set_status_text(
+                &stats_label,
+                &format!("Live DemoItems: {live} | Build time: {ms:.2} ms"),
+            );
+        })
+    };
+
     let search_entry = gtk::SearchEntry::builder()
         .placeholder_text("Incremental search (try: pipeline, rs, alice)")
         .search_delay(0)
@@ -729,13 +973,17 @@ fn build_ui(app: &gtk::Application) {
         .build();
     let clear_search_btn = gtk::Button::with_label("Clear Search");
 
-    let active_table = Rc::new(RefCell::new(build_demo_table(
+    let started = Instant::now();
+    let initial_table = build_demo_table(
         true,
+        false,
         SelectionMode::Single,
         &current_style.borrow(),
         current_width.get(),
         &status,
-    )));
+    );
+    build_ms.set(started.elapsed().as_secs_f64() * 1000.0);
+    let active_table = Rc::new(RefCell::new(initial_table));
 
     let scroller = gtk::ScrolledWindow::builder()
         .hexpand(true)
@@ -750,6 +998,15 @@ fn build_ui(app: &gtk::Application) {
         .valign(gtk::Align::Center)
         .build();
     let mode_label = gtk::Label::new(Some("Tree Mode"));
+
+    let lazy_switch = gtk::Switch::builder()
+        .active(false)
+        .valign(gtk::Align::Center)
+        .build();
+    lazy_switch.set_tooltip_text(Some(
+        "Lazy Loading: virtualize rows / materialize tree branches only when expanded",
+    ));
+    let lazy_label = gtk::Label::new(Some("Lazy Loading"));
 
     let multi_switch = gtk::Switch::builder()
         .active(false)
@@ -834,8 +1091,11 @@ fn build_ui(app: &gtk::Application) {
                 let column = target.column_id.cloned().unwrap_or_else(|| "?".to_owned());
                 let actions = gio::SimpleActionGroup::new();
                 // Expand/Collapse only applies to branches in tree mode;
-                // flat-mode rows retain children() but cannot be expanded.
-                let is_branch = is_tree && item.children().is_some();
+                // flat-mode rows retain children() but cannot be expanded;
+                // lazy-tree branches are recognized by their procedural kind
+                // since their children are not embedded in the item.
+                let is_branch =
+                    is_tree && (item.children().is_some() || lazy_tree_has_children(item));
                 let expanded = is_branch && table_for_ctx.is_row_id_expanded(&id);
                 let toggle_expand =
                     gio::SimpleAction::new("toggle_expand", None::<&glib::VariantTy>);
@@ -935,27 +1195,34 @@ fn build_ui(app: &gtk::Application) {
         let scroller = scroller.clone();
         let columns_btn = columns_btn.clone();
         let mode_switch = mode_switch.clone();
+        let lazy_switch = lazy_switch.clone();
         let multi_switch = multi_switch.clone();
         let status = status.clone();
+        let build_ms = Rc::clone(&build_ms);
+        let update_stats = Rc::clone(&update_stats);
         let wire_table_signals = wire_table_signals.clone();
         let search_entry = search_entry.clone();
         let search_status = search_status.clone();
         move || {
             let memento = active_table.borrow().snapshot_memento();
             let is_tree = mode_switch.is_active();
+            let is_lazy = lazy_switch.is_active();
             let sel_mode = if multi_switch.is_active() {
                 SelectionMode::Multi
             } else {
                 SelectionMode::Single
             };
 
+            let started = Instant::now();
             let new_table = build_demo_table(
                 is_tree,
+                is_lazy,
                 sel_mode,
                 &current_style.borrow(),
                 current_width.get(),
                 &status,
             );
+            build_ms.set(started.elapsed().as_secs_f64() * 1000.0);
             new_table.apply_memento(&memento);
             // Search is transient view state rather than part of TableMemento,
             // so re-apply the current entry text to the rebuilt table.
@@ -968,15 +1235,20 @@ fn build_ui(app: &gtk::Application) {
             scroller.set_child(Some(new_table.widget()));
             *active_table.borrow_mut() = new_table;
 
+            let mode_name = match (is_tree, is_lazy) {
+                (true, true) => "Lazy Tree",
+                (false, true) => "Lazy Flat",
+                (true, false) => "Tree",
+                (false, false) => "Flat",
+            };
             set_status_text(
                 &status,
                 &format!(
-                    "Mode: {} | Selection: {:?} | Pinned column 0: {}",
-                    if is_tree { "Tree" } else { "Flat" },
-                    sel_mode,
+                    "Mode: {mode_name} | Selection: {sel_mode:?} | Pinned column 0: {}",
                     active_table.borrow().has_pinned_column()
                 ),
             );
+            update_stats();
         }
     };
 
@@ -991,6 +1263,14 @@ fn build_ui(app: &gtk::Application) {
     {
         let rebuild = rebuild_table.clone();
         multi_switch.connect_state_set(move |_, _| {
+            rebuild();
+            glib::Propagation::Proceed
+        });
+    }
+
+    {
+        let rebuild = rebuild_table.clone();
+        lazy_switch.connect_state_set(move |_, _| {
             rebuild();
             glib::Propagation::Proceed
         });
@@ -1168,6 +1448,8 @@ fn build_ui(app: &gtk::Application) {
 
     primary_bar.append(&mode_label);
     primary_bar.append(&mode_switch);
+    primary_bar.append(&lazy_label);
+    primary_bar.append(&lazy_switch);
     primary_bar.append(&multi_label);
     primary_bar.append(&multi_switch);
     primary_bar.append(&columns_btn);
@@ -1193,6 +1475,12 @@ fn build_ui(app: &gtk::Application) {
     style_bar.append(&fixed_width_check);
     style_bar.append(&width_spin);
 
+    let status_bar = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .build();
+    status_bar.append(&status);
+    status_bar.append(&stats_label);
+
     let root_box = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .build();
@@ -1200,7 +1488,7 @@ fn build_ui(app: &gtk::Application) {
     root_box.append(&search_bar);
     root_box.append(&style_bar);
     root_box.append(&scroller);
-    root_box.append(&status);
+    root_box.append(&status_bar);
 
     let window = gtk::ApplicationWindow::builder()
         .application(app)
@@ -1211,6 +1499,14 @@ fn build_ui(app: &gtk::Application) {
         .build();
 
     window.present();
+    update_stats();
+    {
+        let update_stats = Rc::clone(&update_stats);
+        glib::timeout_add_local(Duration::from_millis(250), move || {
+            update_stats();
+            glib::ControlFlow::Continue
+        });
+    }
 }
 
 fn main() -> glib::ExitCode {
