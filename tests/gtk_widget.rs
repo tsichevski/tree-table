@@ -2506,6 +2506,74 @@ fn test_lazy_flat_chunk_paging_and_eviction() {
     assert_eq!(gio::prelude::ListModelExt::n_items(list), 750);
 }
 
+fn test_lazy_flat_search_filters_virtual_rows() {
+    const TOTAL: u32 = 30;
+    let flat = gio::ListStore::new::<TestNode>(); // unused by `LazyFlat`
+    let mode = TableMode::LazyFlat {
+        total_items: TOTAL,
+        chunk_size: 4,
+        max_cached_chunks: 2,
+        load_chunk: Box::new(|offset, limit| {
+            let end = offset.saturating_add(limit).min(TOTAL);
+            (offset..end)
+                .map(|i| {
+                    let kind = if i % 3 == 0 { "fruit" } else { "veg" };
+                    TestNode::with_kind(i as u64, &format!("item_{i}"), kind, None)
+                })
+                .collect()
+        }),
+    };
+    let table = TreeTable::with_row_id(
+        flat,
+        mode,
+        SelectionMode::Single,
+        make_specs(),
+        |node: &TestNode| node.id(),
+    );
+
+    assert_eq!(
+        gio::prelude::ListModelExt::n_items(table.selection().upcast_ref::<gio::ListModel>()),
+        TOTAL
+    );
+    assert_eq!(table.search_match_count(), 0);
+
+    table.set_search("FRUIT");
+    assert_eq!(table.search_match_count(), 10);
+    assert_eq!(
+        visible_names(&table),
+        (0..TOTAL)
+            .filter(|i| i % 3 == 0)
+            .map(|i| format!("item_{i}"))
+            .collect::<Vec<_>>()
+    );
+
+    table.set_search("item_29");
+    assert_eq!(table.search_match_count(), 1);
+    assert_eq!(visible_names(&table), vec!["item_29"]);
+
+    table.set_search("missing");
+    assert_eq!(table.search_match_count(), 0);
+    assert!(visible_names(&table).is_empty());
+
+    // Filtering tracks virtual length changes while a query is active.
+    table.set_search("veg");
+    assert_eq!(table.search_match_count(), 20);
+    table.set_virtual_len(10);
+    assert_eq!(table.search_match_count(), 6);
+    assert_eq!(
+        visible_names(&table),
+        vec!["item_1", "item_2", "item_4", "item_5", "item_7", "item_8"]
+    );
+
+    table.clear_search();
+    assert_eq!(table.search_query(), "");
+    assert_eq!(table.search_match_count(), 0);
+    assert_eq!(
+        visible_names(&table),
+        (0..10).map(|i| format!("item_{i}")).collect::<Vec<_>>()
+    );
+}
+
 /// Re-executes this test binary under a fresh Xvfb server when `xvfb-run` is
 /// available. The environment marker prevents infinite recursion. The child
 /// is forced onto the X11 backend (`GDK_BACKEND=x11`, `WAYLAND_DISPLAY`
@@ -2584,5 +2652,6 @@ fn main() {
     test_lazy_tree_load_on_expand_and_drop_on_collapse();
     test_lazy_tree_remembers_nested_expansion_ids();
     test_lazy_flat_chunk_paging_and_eviction();
+    test_lazy_flat_search_filters_virtual_rows();
     println!("gtk_widget integration tests passed");
 }

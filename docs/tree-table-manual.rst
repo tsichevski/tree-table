@@ -336,9 +336,11 @@ no-ops outside ``LazyFlat``):
 - ``invalidate_virtual_cache()``: drops all cached pages and emits a
   whole-range change so the view reloads visible rows on demand.
 
-Client-side sorting and filtering are bypassed on virtual pages; perform those
-operations in the backend/loader and refresh the table via
-``invalidate_virtual_cache()`` / ``set_virtual_len()``.
+Incremental search scans the virtual dataset, hides unmatched rows, and
+highlights matched text just like ``TableMode::Flat``. Both
+``set_virtual_len()`` and ``invalidate_virtual_cache()`` re-apply an active
+query. Client-side sorting is bypassed on virtual pages; perform sorting in
+the backend/loader and refresh the table via these methods.
 
 Row & Cell Context Menus
 ------------------------
@@ -581,7 +583,8 @@ Control the query on ``TreeTable``:
 - ``search_match_count()`` returns the number of rows that directly matched
   before ancestor retention in tree mode (``0`` when search is inactive).
 
-``TableMode::Flat`` keeps only matching rows. In ``TableMode::Tree``, a
+``TableMode::Flat`` and ``TableMode::LazyFlat`` keep only matching rows (for
+lazy flat tables the virtual dataset is scanned). In ``TableMode::Tree``, a
 matching descendant retains its ancestor rows, branches with no matching rows
 are hidden, and ancestors are automatically expanded so matches under
 collapsed branches become visible. Clearing search restores the rows and the

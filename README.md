@@ -80,7 +80,10 @@ println!("matches: {}", table.search_match_count());
 table.clear_search();             // or table.set_search("   ");
 ```
 
-In `TableMode::Tree`, a matching descendant keeps its ancestor rows visible,
+`TableMode::Flat` and `TableMode::LazyFlat` keep only matching rows; in
+lazy flat mode the virtual dataset is scanned so unmatched virtual rows are
+filtered out as well. In `TableMode::Tree`, a matching descendant keeps its
+ancestor rows visible,
 branches with no matching rows disappear, and ancestors are automatically
 expanded to reveal matches. Clearing search restores the rows and the
 expansion state that existed before search started (branches opened only for
@@ -162,7 +165,7 @@ let table = TreeTable::new(
 );
 ```
 
-At most `max_cached_chunks` chunks are retained; loading another chunk evicts the least-recently-used chunk and drops its GObjects. `set_virtual_len(new_total)` updates the reported row count and clears cached pages; `invalidate_virtual_cache()` drops all cached pages and notifies the view. Both are no-ops outside `LazyFlat`. Client-side sorting and filtering are bypassed on virtual pages, so handle those in the loader/backend and refresh via these methods.
+At most `max_cached_chunks` chunks are retained; loading another chunk evicts the least-recently-used chunk and drops its GObjects. `set_virtual_len(new_total)` updates the reported row count and clears cached pages; `invalidate_virtual_cache()` drops all cached pages and notifies the view. Both are no-ops outside `LazyFlat`, and both re-apply an active search query. Incremental search filters virtual rows the same way as `TableMode::Flat`, highlighting matches and hiding unmatched rows. Client-side sorting is bypassed on virtual pages, so handle sorting in the loader/backend and refresh via these methods.
 
 ## Context Menus
 

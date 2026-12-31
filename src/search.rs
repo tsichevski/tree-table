@@ -9,9 +9,8 @@
 //! [`SearchState`] holds the non-GTK-specific transient state for an active
 //! search: the registered cell binders, filters, watched models, and the
 //! subtree-match cache. [`TableMode::LazyFlat`](crate::spec::TableMode::LazyFlat)
-//! is backend-driven, so an instance created with
-//! [`with_search_noop`](SearchState::with_search_noop) treats search matching
-//! as a no-op on the in-memory filter model. [`TableMode::LazyTree`](crate::spec::TableMode::LazyTree)
+//! filters its virtual rows directly in [`crate::TreeTable`] by scanning the
+//! paged items through this state's row matcher. [`TableMode::LazyTree`](crate::spec::TableMode::LazyTree)
 //! traverses unexpanded children through the `search_children` callback the
 //! caller supplies (see [`crate::model::LazyTreeHooks`]); without one, only
 //! root and currently loaded rows are matched.
@@ -317,7 +316,7 @@ impl SearchState {
         }
     }
 
-    fn row_matches(&self, obj: &glib::Object, query: &SearchQuery) -> bool {
+    pub(crate) fn row_matches(&self, obj: &glib::Object, query: &SearchQuery) -> bool {
         if self.search_noop || query.is_empty() {
             return false;
         }

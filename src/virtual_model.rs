@@ -28,6 +28,9 @@ mod imp {
         pub load_chunk: RefCell<Option<LoadChunkCallback>>,
         /// Ordered from least-recently used (index `0`) to most-recently used (back).
         pub cache: RefCell<Vec<(u32, Vec<glib::Object>)>>,
+        /// Optional search filter: visible position -> source position. `None`
+        /// exposes every source item in order.
+        pub filter: RefCell<Option<Vec<u32>>>,
     }
 
     impl Default for VirtualListModel {
@@ -39,29 +42,14 @@ mod imp {
                 max_cached_chunks: Cell::new(1),
                 load_chunk: RefCell::new(None),
                 cache: RefCell::new(Vec::new()),
+                filter: RefCell::new(None),
             }
         }
     }
 
-    #[glib::object_subclass]
-    impl ObjectSubclass for VirtualListModel {
-        const NAME: &'static str = "TreeTableVirtualListModel";
-        type Type = super::VirtualListModel;
-        type Interfaces = (gio::ListModel,);
-    }
-
-    impl ObjectImpl for VirtualListModel {}
-
-    impl ListModelImpl for VirtualListModel {
-        fn item_type(&self) -> glib::Type {
-            self.item_type.get()
-        }
-
-        fn n_items(&self) -> u32 {
-            self.total_items.get()
-        }
-
-        fn item(&self, position: u32) -> Option<glib::Object> {
+    impl VirtualListModel {
+        /// Loads the item at an unfiltered source position.
+        pub(super) fn load_item(&self, position: u32) -> Option<glib::Object> {
             let total = self.total_items.get();
             if position >= total {
                 return None;
@@ -100,6 +88,39 @@ mod imp {
                 cache.remove(0);
             }
             result
+        }
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for VirtualListModel {
+        const NAME: &'static str = "TreeTableVirtualListModel";
+        type Type = super::VirtualListModel;
+        type Interfaces = (gio::ListModel,);
+    }
+
+    impl ObjectImpl for VirtualListModel {}
+
+    impl ListModelImpl for VirtualListModel {
+        fn item_type(&self) -> glib::Type {
+            self.item_type.get()
+        }
+
+        fn n_items(&self) -> u32 {
+            match &*self.filter.borrow() {
+                Some(indices) => indices.len() as u32,
+                None => self.total_items.get(),
+            }
+        }
+
+        fn item(&self, position: u32) -> Option<glib::Object> {
+            let source_position = {
+                let filter = self.filter.borrow();
+                match filter.as_ref() {
+                    Some(indices) => *indices.get(position as usize)?,
+                    None => position,
+                }
+            };
+            self.load_item(source_position)
         }
     }
 }
@@ -141,18 +162,73 @@ impl VirtualListModel {
     /// Drop all cached chunks and notify listeners that the whole range changed.
     pub fn invalidate_cache(&self) {
         self.imp().cache.borrow_mut().clear();
-        let total = self.imp().total_items.get();
-        if total > 0 {
-            gio::prelude::ListModelExt::items_changed(self, 0, total, total);
+        let len = gio::prelude::ListModelExt::n_items(self);
+        if len > 0 {
+            gio::prelude::ListModelExt::items_changed(self, 0, len, len);
         }
     }
 
     /// Update the reported total item count, dropping all cached chunks and
-    /// notifying listeners of the change.
+    /// any active filter, and notifying listeners of the change.
     pub fn set_total_items(&self, new_total: u32) {
+        let old_len = gio::prelude::ListModelExt::n_items(self);
         self.imp().cache.borrow_mut().clear();
-        let old_total = self.imp().total_items.replace(new_total);
-        gio::prelude::ListModelExt::items_changed(self, 0, old_total, new_total);
+        *self.imp().filter.borrow_mut() = None;
+        self.imp().total_items.set(new_total);
+        gio::prelude::ListModelExt::items_changed(self, 0, old_len, new_total);
+    }
+
+    /// Visits every source item (ignoring any active filter) and returns the
+    /// ascending source positions accepted by `predicate`.
+    pub(crate) fn matching_positions(
+        &self,
+        mut predicate: impl FnMut(&glib::Object) -> bool,
+    ) -> Vec<u32> {
+        let imp = self.imp();
+        let total = imp.total_items.get();
+        let mut positions = Vec::new();
+        for position in 0..total {
+            if let Some(item) = imp.load_item(position)
+                && predicate(&item)
+            {
+                positions.push(position);
+            }
+        }
+        positions
+    }
+
+    /// Replaces the active filter with `positions`, which maps visible row
+    /// positions to ascending source positions. Returns the number of visible
+    /// rows.
+    pub(crate) fn apply_filter(&self, mut positions: Vec<u32>) -> usize {
+        let imp = self.imp();
+        let total = imp.total_items.get();
+        positions.retain(|&position| position < total);
+        positions.sort_unstable();
+        positions.dedup();
+
+        let count = positions.len();
+        let identity = count as u32 == total
+            && positions
+                .iter()
+                .enumerate()
+                .all(|(index, position)| *position == index as u32);
+        let old_len = gio::prelude::ListModelExt::n_items(self);
+        *imp.filter.borrow_mut() = if identity { None } else { Some(positions) };
+        let new_len = gio::prelude::ListModelExt::n_items(self);
+        gio::prelude::ListModelExt::items_changed(self, 0, old_len, new_len);
+        count
+    }
+
+    /// Removes any active filter, restoring all source items in order.
+    pub(crate) fn clear_filter(&self) {
+        if self.imp().filter.borrow().is_none() {
+            return;
+        }
+        let old_len = gio::prelude::ListModelExt::n_items(self);
+        *self.imp().filter.borrow_mut() = None;
+        let new_len = gio::prelude::ListModelExt::n_items(self);
+        gio::prelude::ListModelExt::items_changed(self, 0, old_len, new_len);
     }
 }
 

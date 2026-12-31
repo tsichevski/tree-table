@@ -565,6 +565,9 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> TreeTableInner<
         }
         self.search.replace_query(SearchQuery::default());
         self.search.set_match_count(0);
+        if let Some(model) = self.virtual_model.as_ref() {
+            model.clear_filter();
+        }
         self.search.notify_filters();
         if self.is_tree
             && let Some(snapshot) = self.search_snapshot.borrow_mut().take()
@@ -989,6 +992,10 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> TreeTable<T, Id
     pub fn invalidate_virtual_cache(&self) {
         if let Some(model) = self.inner.virtual_model.as_ref() {
             model.invalidate_cache();
+            if !self.inner.search.is_empty() {
+                self.refresh_virtual_search();
+                self.inner.search.refresh_cells();
+            }
         }
     }
 
@@ -997,6 +1004,10 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> TreeTable<T, Id
     pub fn set_virtual_len(&self, total_items: u32) {
         if let Some(model) = self.inner.virtual_model.as_ref() {
             model.set_total_items(total_items);
+            if !self.inner.search.is_empty() {
+                self.refresh_virtual_search();
+                self.inner.search.refresh_cells();
+            }
         }
     }
 
@@ -1265,9 +1276,11 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> TreeTable<T, Id
     /// search and restores the unfiltered model.
     ///
     /// Matching is a case-insensitive substring search OR-ed across all columns
-    /// declared with [`ColumnSpec::search_text`]. In tree mode ancestor rows of
-    /// matching descendants are retained and automatically expanded while
-    /// search is active; clearing restores the pre-search expansion state.
+    /// declared with [`ColumnSpec::search_text`]. In flat and lazy-flat modes
+    /// only matching rows remain visible (lazy-flat scans its virtual items).
+    /// In tree mode ancestor rows of matching descendants are retained and
+    /// automatically expanded while search is active; clearing restores the
+    /// pre-search expansion state.
     pub fn set_search(&self, query: &str) {
         let normalized = SearchQuery::new(query);
         if normalized.is_empty() {
@@ -1281,7 +1294,11 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> TreeTable<T, Id
         }
 
         self.inner.search.replace_query(normalized);
-        self.inner.search.update_match_count();
+        if self.inner.virtual_model.is_some() {
+            self.refresh_virtual_search();
+        } else {
+            self.inner.search.update_match_count();
+        }
         self.inner.search.notify_filters();
         if self.inner.is_tree {
             self.expand_search_ancestors();
@@ -1297,6 +1314,9 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> TreeTable<T, Id
 
         self.inner.search.replace_query(SearchQuery::default());
         self.inner.search.set_match_count(0);
+        if let Some(model) = self.inner.virtual_model.as_ref() {
+            model.clear_filter();
+        }
         self.inner.search.notify_filters();
         if self.inner.is_tree {
             let snapshot = self.inner.search_snapshot.borrow_mut().take();
@@ -1317,6 +1337,23 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> TreeTable<T, Id
     /// retention in tree mode. Returns `0` when no query is active.
     pub fn search_match_count(&self) -> usize {
         self.inner.search.match_count()
+    }
+
+    /// Recomputes the filtered mapping of a `LazyFlat` virtual model from the
+    /// current query and updates the match count. No-op in other modes.
+    fn refresh_virtual_search(&self) {
+        let Some(model) = self.inner.virtual_model.as_ref() else {
+            return;
+        };
+        if self.inner.search.is_empty() {
+            model.clear_filter();
+            self.inner.search.set_match_count(0);
+            return;
+        }
+        let query = self.inner.search.query();
+        let positions = model.matching_positions(|obj| self.inner.search.row_matches(obj, &query));
+        let count = model.apply_filter(positions);
+        self.inner.search.set_match_count(count);
     }
 
     fn snapshot_expansion(&self) -> ExpansionSnapshot<R> {
