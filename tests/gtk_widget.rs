@@ -731,7 +731,11 @@ fn test_expanded_child_labels_not_ellipsized() {
     // parents' short names fit. Leave `max_width_chars` unset and give the
     // column an `initial_width` baseline instead.
     let children = gio::ListStore::new::<TestNode>();
-    children.append(&TestNode::with_id(2, "a_very_long_child_item_name_that_exceeds_the_cap", None));
+    children.append(&TestNode::with_id(
+        2,
+        "a_very_long_child_item_name_that_exceeds_the_cap",
+        None,
+    ));
     let root = gio::ListStore::new::<TestNode>();
     root.append(&TestNode::with_id(1, "short_parent", Some(children)));
 
@@ -783,8 +787,7 @@ fn test_expanded_child_labels_not_ellipsized() {
             || labels_in(table.widget().upcast_ref::<gtk::Widget>())
                 .iter()
                 .any(|l| {
-                    l.label() == "a_very_long_child_item_name_that_exceeds_the_cap"
-                        && l.allocated_width() > 0
+                    l.label() == "a_very_long_child_item_name_that_exceeds_the_cap" && l.width() > 0
                 }),
             std::time::Duration::from_secs(2),
         ),

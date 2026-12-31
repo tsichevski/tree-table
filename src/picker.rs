@@ -2,7 +2,8 @@
 //!
 //! Whenever the popover maps on screen (`connect_map`), it refreshes its rows
 //! from the live column order of [`TreeTable`]. When
-//! [`TreeTable::has_pinned_column`] is `true` (`TableMode::Tree`), index `0` is
+//! [`TreeTable::has_pinned_column`] is `true` (`TableMode::Tree` and
+//! `TableMode::LazyTree`), index `0` is
 //! rendered checked and insensitive and secondary columns move within
 //! `1..total`. In `TableMode::Flat`, all columns (including index `0`) have
 //! active visibility toggles and move buttons across `0..total`.

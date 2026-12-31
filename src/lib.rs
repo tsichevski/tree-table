@@ -17,6 +17,7 @@
 //! - [`model`]: Unified `Flat` and `Tree` model/sorter pipeline (`bind_model`)
 //!   plus row-unwrapping helpers (`extract_item`, `extract_row`).
 //! - [`pin`]: Index-`0` lock ([`PinnedColumn`]) installed in `TableMode::Tree`
+//!   and `TableMode::LazyTree`
 //!   so the tree expander column cannot be moved, removed, or hidden.
 //! - [`picker`]: Ready-made column chooser popover ([`build_column_picker`]).
 //! - [`widget`]: High-level [`TreeTable`] controller wrapping `gtk::ColumnView`
@@ -27,11 +28,11 @@
 pub use gtk::{gio, glib};
 
 pub mod model;
-pub(crate) mod virtual_model;
 pub mod picker;
 pub mod pin;
 pub mod search;
 pub mod spec;
+pub(crate) mod virtual_model;
 pub mod widget;
 
 pub use model::{bind_model, extract_item, extract_row};
@@ -40,7 +41,7 @@ pub use pin::PinnedColumn;
 pub use search::{SearchQuery, highlight_ranges, matches};
 pub use spec::{
     BindCellFn, ChildrenFn, ColumnId, ColumnSpec, ContextMenu, ContextMenuTarget, HasChildrenFn,
-    LoadChunkFn, MakeCellFn, RowId, RowIdFn, SearchTextFn, SelectionMode, TableConfig, TableMemento,
-    TableMode, TableStyle, TableWidth, ignore_search_highlight,
+    LoadChunkFn, MakeCellFn, RowId, RowIdFn, SearchTextFn, SelectionMode, TableConfig,
+    TableMemento, TableMode, TableStyle, TableWidth, ignore_search_highlight,
 };
 pub use widget::{ColumnEntry, NormalizedLayout, TreeTable, normalize_layout, render_table_css};

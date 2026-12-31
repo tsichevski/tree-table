@@ -43,7 +43,7 @@ pub trait RowId: Clone + Eq + Hash + Debug + 'static {}
 
 impl<T: Clone + Eq + Hash + Debug + 'static> RowId for T {}
 
-/// Closure returning the child list model for a branch node in `TableMode::Tree`.
+/// Closure returning the child list model for a branch node in `TableMode::Tree` and `TableMode::LazyTree`.
 ///
 /// Return `Some(child_model)` for branch nodes and `None` for leaf nodes.
 pub type ChildrenFn<T> = Box<dyn Fn(&T) -> Option<gio::ListModel> + 'static>;

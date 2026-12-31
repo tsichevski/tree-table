@@ -7,12 +7,15 @@
 //! the least-recently used page is evicted (dropping its `GObject`s) once the
 //! cache overflows.
 
-use gtk::{gio, glib, prelude::*};
 use gtk::subclass::prelude::*;
+use gtk::{gio, glib, prelude::*};
 
 use std::cell::{Cell, RefCell};
 
 use crate::spec::LoadChunkFn;
+
+/// Loader for a page of virtual items, as recorded by [`VirtualListModel`].
+type LoadChunkCallback = Box<dyn Fn(u32, u32) -> Vec<glib::Object>>;
 
 mod imp {
     use super::*;
@@ -22,7 +25,7 @@ mod imp {
         pub total_items: Cell<u32>,
         pub chunk_size: Cell<u32>,
         pub max_cached_chunks: Cell<usize>,
-        pub load_chunk: RefCell<Option<Box<dyn Fn(u32, u32) -> Vec<glib::Object>>>>,
+        pub load_chunk: RefCell<Option<LoadChunkCallback>>,
         /// Ordered from least-recently used (index `0`) to most-recently used (back).
         pub cache: RefCell<Vec<(u32, Vec<glib::Object>)>>,
     }
@@ -136,8 +139,6 @@ impl VirtualListModel {
     }
 
     /// Drop all cached chunks and notify listeners that the whole range changed.
-    // Consumed by the `TreeTable` controls wired up in Stage 4.
-    #[allow(dead_code)]
     pub fn invalidate_cache(&self) {
         self.imp().cache.borrow_mut().clear();
         let total = self.imp().total_items.get();
@@ -148,8 +149,6 @@ impl VirtualListModel {
 
     /// Update the reported total item count, dropping all cached chunks and
     /// notifying listeners of the change.
-    // Consumed by the `TreeTable` controls wired up in Stage 4.
-    #[allow(dead_code)]
     pub fn set_total_items(&self, new_total: u32) {
         self.imp().cache.borrow_mut().clear();
         let old_total = self.imp().total_items.replace(new_total);

@@ -9,20 +9,20 @@
 //!   the sorters attached to its columns.
 //! - **Cell recycling (`SignalListItemFactory`)**:
 //!   1. `connect_setup` allocates the cell widget (wrapped in `gtk::TreeExpander`
-//!      only for column `0` in `TableMode::Tree`).
+//!      only for column `0` in `TableMode::Tree` and `TableMode::LazyTree`).
 //!   2. `connect_bind` unwraps `(Option<gtk::TreeListRow>, Option<T>)` via
 //!      [`extract_row`] and populates the widget.
 //!   3. `connect_unbind` clears `TreeExpander::set_list_row(None)` so recycled
 //!      widgets never retain stale row handles.
 //! - **Mode-scoped slot-`0` lock**: [`PinnedColumn`] is installed only in
-//!   `TableMode::Tree`. In `TableMode::Flat`, column `0` can be moved and
-//!   hidden freely.
+//!   `TableMode::Tree` and `TableMode::LazyTree`. In `TableMode::Flat` and
+//!   `TableMode::LazyFlat`, column `0` can be moved and hidden freely.
 //! - **Instance-scoped CSS styling**: Each `TreeTable` attaches a unique
 //!   `.tree-table-<n>` CSS class and `gtk::CssProvider` so [`TreeTable::set_style`]
 //!   can adjust font size, row height, and cell padding without affecting
 //!   other `ColumnView` widgets in the application.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::marker::PhantomData;
@@ -42,16 +42,17 @@ type CellBindings = std::rc::Rc<
 >;
 
 use crate::model::{
-    CellRefreshFn, ChildrenCallback, SearchExtractor, SearchState, bind_model_with_search,
-    extract_item, extract_row,
+    CellRefreshFn, ChildrenCallback, LazyTreeHooks, SearchExtractor, SearchState,
+    bind_lazy_tree_with_search, bind_model_with_search, extract_item, extract_row,
 };
 use crate::pin::PinnedColumn;
 use crate::search::{SearchQuery, highlight_ranges};
 use crate::spec::{
-    BindCellFn, ColumnId, ColumnSpec, ContextMenu, ContextMenuTarget, MakeCellFn, RowId, RowIdFn,
-    SelectionMode, TableMemento, TableMode, TableStyle, TableWidth, TooltipFn,
+    BindCellFn, ChildrenFn, ColumnId, ColumnSpec, ContextMenu, ContextMenuTarget, MakeCellFn,
+    RowId, RowIdFn, SelectionMode, TableMemento, TableMode, TableStyle, TableWidth, TooltipFn,
     is_search_highlight_ignored,
 };
+use crate::virtual_model::VirtualListModel;
 
 static NEXT_STYLE_ID: AtomicUsize = AtomicUsize::new(1);
 
@@ -81,10 +82,11 @@ pub struct NormalizedLayout<Id: ColumnId = String> {
 
 /// Reconciles an arbitrary or outdated [`TableMemento`] against `known_ids`.
 ///
-/// When `pinned_id` is `Some(pin)` (`TableMode::Tree`), `pin` is always placed
-/// at index `0` and removed from `hidden_columns`. When `pinned_id` is `None`
-/// (`TableMode::Flat`), all known columns—including the initial column `0`—can
-/// be reordered and hidden freely.
+/// When `pinned_id` is `Some(pin)` (`TableMode::Tree` and
+/// `TableMode::LazyTree`), `pin` is always placed at index `0` and removed
+/// from `hidden_columns`. When `pinned_id` is `None` (`TableMode::Flat` and
+/// `TableMode::LazyFlat`), all known columns—including the initial column
+/// `0`—can be reordered and hidden freely.
 pub fn normalize_layout<Id: ColumnId, R: RowId>(
     pinned_id: Option<&Id>,
     known_ids: &[Id],
@@ -197,6 +199,28 @@ enum ExpansionSnapshot<R> {
     Objects(Vec<glib::Object>),
 }
 
+/// Model construction descriptor built from `mode` before the view exists.
+enum Pipeline<T: glib::object::IsA<glib::Object>> {
+    Flat,
+    Tree(ChildrenCallback),
+    LazyTree {
+        hooks: LazyTreeHooks<T>,
+        search_cb: ChildrenCallback,
+        load_children: Rc<ChildrenFn<T>>,
+    },
+    LazyFlat(VirtualListModel),
+}
+
+/// Lazy-tree runtime kept on [`TreeTableInner`] once the pipeline is bound.
+///
+/// `load_children` materializes the children of an expanded branch;
+/// `wired` tracks the `gtk::TreeListRow`s that already carry an
+/// `expanded-notify` connection so the lifecycle never double-connects.
+struct LazyTreeRuntime<T: glib::object::IsA<glib::Object>> {
+    load_children: Rc<ChildrenFn<T>>,
+    wired: RefCell<Vec<glib::WeakRef<gtk::TreeListRow>>>,
+}
+
 struct TreeTableInner<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> {
     view: gtk::ColumnView,
     selection: gtk::SelectionModel,
@@ -220,10 +244,25 @@ struct TreeTableInner<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId
     cell_bindings: CellBindings,
     /// The currently presented context-menu popover, if one is open.
     active_popover: RefCell<Option<gtk::PopoverMenu>>,
+    /// Domain IDs of branches remembered as expanded for
+    /// [`TableMode::LazyTree`]. Persists across collapse and re-expand
+    /// cycles so nested expansion state can be restored.
+    remembered_expanded_ids: RefCell<Vec<R>>,
+    /// Suppresses removal from `remembered_expanded_ids` while a branch's
+    /// children are dropped (e.g. when an ancestor collapses or during
+    /// teardown), so descendant IDs stay remembered.
+    suppress_collapse_forget: Cell<bool>,
+    /// Lazy-tree expansion lifecycle; `None` outside [`TableMode::LazyTree`].
+    lazy_tree: Option<LazyTreeRuntime<T>>,
+    /// Paged virtual model backing [`TableMode::LazyFlat`], kept for the
+    /// `invalidate_virtual_cache` / `set_virtual_len` controls.
+    virtual_model: Option<VirtualListModel>,
 }
 
 impl<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> Drop for TreeTableInner<T, Id, R> {
     fn drop(&mut self) {
+        // Teardown must not erase remembered branch IDs either.
+        self.suppress_collapse_forget.set(true);
         self.dismiss_active_popover();
         gtk::style_context_remove_provider_for_display(&self.view.display(), &self.css_provider);
     }
@@ -679,6 +718,162 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> TreeTableInner<
     }
 }
 
+/// The persistent backing store of `row`'s children, if any.
+///
+/// `gtk::TreeListRow::children()` returns the child model produced by the
+/// `create_func` (the `gtk::FilterListModel` wrapping the branch's
+/// `gio::ListStore`), so nested branches are always found through live
+/// object references rather than pointer-keyed maps.
+fn lazy_branch_store(row: &gtk::TreeListRow) -> Option<gio::ListStore> {
+    let child_model = row.children()?;
+    let filtered = child_model.downcast::<gtk::FilterListModel>().ok()?;
+    filtered.model()?.downcast::<gio::ListStore>().ok()
+}
+
+/// Connects `expanded-notify` on every `gtk::TreeListRow` in the flattened
+/// selection model that does not carry one yet. Rows created afterwards
+/// (e.g. by re-expanding a collapsed branch) are wired by the splice path
+/// in [`on_lazy_expanded_notify`].
+fn wire_lazy_tree_rows<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId>(
+    inner: &Rc<TreeTableInner<T, Id, R>>,
+) {
+    let Some(rt) = inner.lazy_tree.as_ref() else {
+        return;
+    };
+    // Drop weak references to rows that are gone so the guard list does
+    // not grow without bound.
+    rt.wired
+        .borrow_mut()
+        .retain(|weak| weak.upgrade().is_some());
+
+    let list = inner.selection.upcast_ref::<gio::ListModel>();
+    for pos in 0..gio::prelude::ListModelExt::n_items(list) {
+        let Some(obj) = gio::prelude::ListModelExt::item(list, pos) else {
+            continue;
+        };
+        let Ok(row) = obj.downcast::<gtk::TreeListRow>() else {
+            continue;
+        };
+        let already_wired = rt
+            .wired
+            .borrow()
+            .iter()
+            .any(|weak| weak.upgrade().is_some_and(|wired| wired == row));
+        if already_wired {
+            continue;
+        }
+        rt.wired.borrow_mut().push(row.downgrade());
+        let weak = Rc::downgrade(inner);
+        row.connect_expanded_notify(move |row| {
+            let Some(inner) = weak.upgrade() else {
+                return;
+            };
+            on_lazy_expanded_notify(&inner, row);
+        });
+    }
+}
+
+/// `expanded-notify` handler driving the [`TableMode::LazyTree`] lifecycle.
+///
+/// On expand: remembers the branch's domain ID (so nested expansion state
+/// survives collapse/re-expand cycles), materializes the children via
+/// `load_children` into the branch's backing store, wires any newly
+/// appeared rows, and cascades expansion into loaded child branches whose
+/// IDs are remembered. On collapse: drops the children (dropping their
+/// `GObject`s immediately) without erasing remembered descendant IDs; only
+/// the directly collapsed branch's own ID is forgotten, and only for
+/// user/programmatic collapses, not for descendants disposed alongside an
+/// ancestor.
+fn on_lazy_expanded_notify<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId>(
+    inner: &Rc<TreeTableInner<T, Id, R>>,
+    row: &gtk::TreeListRow,
+) {
+    let Some(rt) = inner.lazy_tree.as_ref() else {
+        return;
+    };
+    if row.is_expanded() {
+        let Some(item) = row.item().and_downcast::<T>() else {
+            return;
+        };
+        if let Some(extract_id) = inner.row_id.as_ref() {
+            let id = extract_id(&item);
+            let mut remembered = inner.remembered_expanded_ids.borrow_mut();
+            if !remembered.contains(&id) {
+                remembered.push(id);
+            }
+        }
+        if let Some(store) = lazy_branch_store(row)
+            && let Some(children) = (rt.load_children)(&item)
+        {
+            let n = gio::prelude::ListModelExt::n_items(&children);
+            let mut objects = Vec::with_capacity(n as usize);
+            for pos in 0..n {
+                if let Some(obj) = gio::prelude::ListModelExt::item(&children, pos) {
+                    objects.push(obj);
+                }
+            }
+            store.splice(0, store.n_items(), &objects);
+        }
+        // Wire the rows that just appeared so their `expanded-notify`
+        // handlers fire on (re)expansion before the cascade below expands them.
+        wire_lazy_tree_rows(inner);
+        // Cascade re-expansion: expand newly loaded child branches whose
+        // domain IDs are remembered (recursively through the notify handler).
+        if let Some(extract_id) = inner.row_id.as_ref() {
+            let remembered = inner.remembered_expanded_ids.borrow().clone();
+            let list = inner.selection.upcast_ref::<gio::ListModel>();
+            let n = gio::prelude::ListModelExt::n_items(list);
+            let mut targets = Vec::new();
+            for pos in 0..n {
+                let Some(obj) = gio::prelude::ListModelExt::item(list, pos) else {
+                    continue;
+                };
+                let Ok(candidate) = obj.downcast::<gtk::TreeListRow>() else {
+                    continue;
+                };
+                if !candidate.is_expandable() || candidate.is_expanded() {
+                    continue;
+                }
+                if candidate.parent().as_ref() != Some(row) {
+                    continue;
+                }
+                let Some(child_item) = candidate.item().and_downcast::<T>() else {
+                    continue;
+                };
+                if remembered.iter().any(|id| *id == extract_id(&child_item)) {
+                    targets.push(candidate);
+                }
+            }
+            for candidate in targets {
+                candidate.set_expanded(true);
+            }
+        }
+    } else {
+        // Child branches are disposed by the tree model's own refcount
+        // cascade (the branch stores are held weakly in `loaded_stores`),
+        // which also destroys the descendant rows; each destroyed row fires
+        // `expanded-notify` with `is_expanded() == false`. Rows that were
+        // destroyed report `is_expandable() == false` and must not be
+        // touched (their `item` is gone); live collapsed branches always
+        // report expandable and only they forget their own ID. Child rows of
+        // a collapsing ancestor therefore keep their remembered IDs unless
+        // suppression (ancestor collapse of a remembered subtree or teardown)
+        // says otherwise.
+        if inner.suppress_collapse_forget.get() || !row.is_expandable() {
+            return;
+        }
+        if let (Some(extract_id), Some(item)) =
+            (inner.row_id.as_ref(), row.item().and_downcast::<T>())
+        {
+            let id = extract_id(&item);
+            inner
+                .remembered_expanded_ids
+                .borrow_mut()
+                .retain(|x| *x != id);
+        }
+    }
+}
+
 /// Unified `Flat` / `Tree` table controller over `gtk::ColumnView`.
 pub struct TreeTable<T: glib::object::IsA<glib::Object>, Id: ColumnId = String, R: RowId = ()> {
     inner: Rc<TreeTableInner<T, Id, R>>,
@@ -789,6 +984,22 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> TreeTable<T, Id
         *self.inner.table_width.borrow()
     }
 
+    /// Drops every cached page of a `TableMode::LazyFlat` table and notifies
+    /// observers that the whole range changed. No-op in other modes.
+    pub fn invalidate_virtual_cache(&self) {
+        if let Some(model) = self.inner.virtual_model.as_ref() {
+            model.invalidate_cache();
+        }
+    }
+
+    /// Updates the reported item count of a `TableMode::LazyFlat` table,
+    /// dropping all cached pages. No-op in other modes.
+    pub fn set_virtual_len(&self, total_items: u32) {
+        if let Some(model) = self.inner.virtual_model.as_ref() {
+            model.set_total_items(total_items);
+        }
+    }
+
     fn build_internal(
         root: gio::ListStore,
         mode: TableMode<T>,
@@ -801,16 +1012,61 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> TreeTable<T, Id
             "TreeTable requires at least one column"
         );
 
-        let children_cb: Option<ChildrenCallback> = match mode {
-            TableMode::Flat => None,
-            TableMode::Tree { children } => Some(Rc::new(move |obj: &glib::Object| {
+        let is_tree = matches!(&mode, TableMode::Tree { .. } | TableMode::LazyTree { .. });
+
+        let pipeline: Pipeline<T> = match mode {
+            TableMode::Flat => Pipeline::Flat,
+            TableMode::Tree { children } => Pipeline::Tree(Rc::new(move |obj: &glib::Object| {
                 obj.downcast_ref::<T>().and_then(&children)
             })),
-            // Placeholder until Stage 3 wires the lazy pipeline.
-            TableMode::LazyFlat { .. } => None,
-            TableMode::LazyTree { .. } => todo!("Stage 3 wires TableMode::LazyTree"),
+            TableMode::LazyFlat {
+                total_items,
+                chunk_size,
+                max_cached_chunks,
+                load_chunk,
+            } => Pipeline::LazyFlat(VirtualListModel::new(
+                total_items,
+                chunk_size,
+                max_cached_chunks,
+                load_chunk,
+            )),
+            TableMode::LazyTree {
+                has_children,
+                load_children,
+                search_children,
+            } => {
+                let hooks = LazyTreeHooks {
+                    has_children: Rc::new(has_children),
+                    load_children: Rc::new(load_children),
+                    branch_stores: Rc::new(RefCell::new(Vec::new())),
+                    loaded_stores: Rc::new(RefCell::new(HashMap::new())),
+                };
+                let search_children = Rc::new(search_children);
+                let loaded_stores = Rc::clone(&hooks.loaded_stores);
+                let load_children = Rc::clone(&hooks.load_children);
+                let search_cb: ChildrenCallback = Rc::new(move |obj: &glib::Object| {
+                    let item = obj.downcast_ref::<T>()?;
+                    if let Some(sc) = search_children.as_deref() {
+                        return sc(item);
+                    }
+                    loaded_stores
+                        .borrow()
+                        .get(&(item.as_ptr() as usize))
+                        .and_then(|weak| weak.upgrade())
+                        .map(|store| store.upcast())
+                });
+                Pipeline::LazyTree {
+                    hooks,
+                    search_cb,
+                    load_children,
+                }
+            }
         };
-        let is_tree = children_cb.is_some();
+        let children_cb: Option<ChildrenCallback> = match &pipeline {
+            Pipeline::Flat | Pipeline::LazyFlat(_) => None,
+            Pipeline::Tree(cb) => Some(cb.clone()),
+            Pipeline::LazyTree { search_cb, .. } => Some(search_cb.clone()),
+        };
         let view = gtk::ColumnView::builder()
             .reorderable(true)
             .show_row_separators(true)
@@ -896,13 +1152,57 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> TreeTable<T, Id
         let pin =
             pinned_spec.map(|(pin_id, pin_col)| PinnedColumn::install(&view, pin_id, &pin_col));
 
-        let selection = bind_model_with_search(
-            &view,
-            root.clone(),
-            children_cb,
-            selection_mode,
-            Rc::clone(&search),
-        );
+        let (selection, virtual_model, lazy_tree) = match pipeline {
+            Pipeline::Flat => (
+                bind_model_with_search(
+                    &view,
+                    root.clone(),
+                    None,
+                    selection_mode,
+                    Rc::clone(&search),
+                ),
+                None,
+                None,
+            ),
+            Pipeline::Tree(cb) => (
+                bind_model_with_search(
+                    &view,
+                    root.clone(),
+                    Some(cb),
+                    selection_mode,
+                    Rc::clone(&search),
+                ),
+                None,
+                None,
+            ),
+            Pipeline::LazyTree {
+                hooks,
+                load_children,
+                ..
+            } => (
+                bind_lazy_tree_with_search(
+                    &view,
+                    root.clone(),
+                    hooks,
+                    selection_mode,
+                    Rc::clone(&search),
+                ),
+                None,
+                Some(LazyTreeRuntime {
+                    load_children,
+                    wired: RefCell::new(Vec::new()),
+                }),
+            ),
+            Pipeline::LazyFlat(model) => {
+                let list_model: gio::ListModel = model.clone().upcast();
+                let selection: gtk::SelectionModel = match selection_mode {
+                    SelectionMode::Single => gtk::SingleSelection::new(Some(list_model)).upcast(),
+                    SelectionMode::Multi => gtk::MultiSelection::new(Some(list_model)).upcast(),
+                };
+                view.set_model(Some(&selection));
+                (selection, Some(model), None)
+            }
+        };
 
         let table = Self {
             inner: Rc::new(TreeTableInner {
@@ -921,10 +1221,27 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> TreeTable<T, Id
                 context_menu_handler: RefCell::new(None),
                 active_popover: RefCell::new(None),
                 cell_bindings,
+                remembered_expanded_ids: RefCell::new(Vec::new()),
+                suppress_collapse_forget: Cell::new(false),
+                lazy_tree,
+                virtual_model,
             }),
             _marker: PhantomData,
         };
         table.attach_context_controllers();
+        if table.inner.lazy_tree.is_some() {
+            // Wire the root branch rows created while the model was bound,
+            // and keep wiring on every model change (appended roots,
+            // re-inserted rows, etc.) so no `gtk::TreeListRow` is ever
+            // left without its `expanded-notify` handler.
+            wire_lazy_tree_rows(&table.inner);
+            let weak = Rc::downgrade(&table.inner);
+            table.selection().connect_items_changed(move |_, _, _, _| {
+                if let Some(inner) = weak.upgrade() {
+                    wire_lazy_tree_rows(&inner);
+                }
+            });
+        }
         // Apply the default policy so a freshly built table already expands
         // (and its auto-sized columns share the pane) before the caller
         // optionally calls `set_table_width`.
@@ -1109,9 +1426,9 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> TreeTable<T, Id
     /// Connects a callback invoked when the user double-clicks a row or
     /// presses `Enter` / `Space` on the focused row.
     ///
-    /// Automatically unwraps `gtk::TreeListRow` in `TableMode::Tree` so the
-    /// handler always receives `&T`. Returns the `glib::SignalHandlerId` so
-    /// callers can disconnect it if needed.
+    /// Automatically unwraps `gtk::TreeListRow` in `TableMode::Tree` and
+    /// `TableMode::LazyTree` so the handler always receives `&T`. Returns the
+    /// `glib::SignalHandlerId` so callers can disconnect it if needed.
     pub fn connect_row_activated<F>(&self, f: F) -> glib::SignalHandlerId
     where
         F: Fn(&T) + 'static,
@@ -1185,7 +1502,8 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> TreeTable<T, Id
         self.inner.view.add_controller(key);
     }
 
-    /// Returns `true` when column `0` is pinned (`TableMode::Tree`).
+    /// Returns `true` when column `0` is pinned (`TableMode::Tree` and
+    /// `TableMode::LazyTree`).
     pub fn has_pinned_column(&self) -> bool {
         self.inner.pin.is_some()
     }
@@ -1469,7 +1787,16 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> TreeTable<T, Id
         false
     }
 
+    /// Returns the domain row IDs of all currently expanded branches.
+    ///
+    /// Returns an empty `Vec` if no `row_id` extractor was configured via
+    /// [`Self::with_row_id`]. In `TableMode::LazyTree` the remembered
+    /// expansion state is returned, so nested branch IDs stay visible even
+    /// while their parent is collapsed.
     pub fn expanded_row_ids(&self) -> Vec<R> {
+        if self.inner.lazy_tree.is_some() {
+            return self.inner.remembered_expanded_ids.borrow().clone();
+        }
         let Some(extract_id) = self.inner.row_id.as_ref() else {
             return Vec::new();
         };
@@ -1494,7 +1821,13 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> TreeTable<T, Id
 
     /// Collapses any branches not in `target_ids` and expands matching branches
     /// top-down so nested subtrees open cleanly in a single pass.
+    ///
+    /// In `TableMode::LazyTree` this also replaces the remembered expansion
+    /// state, so nested branch IDs are (re)loaded through cascade expansion.
     pub fn set_expanded_row_ids(&self, target_ids: &[R]) {
+        if self.inner.lazy_tree.is_some() {
+            *self.inner.remembered_expanded_ids.borrow_mut() = target_ids.to_vec();
+        }
         let Some(extract_id) = self.inner.row_id.as_ref() else {
             return;
         };

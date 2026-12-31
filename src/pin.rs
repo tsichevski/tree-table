@@ -1,4 +1,4 @@
-//! Index-`0` lock used in `TableMode::Tree` to keep the tree column fixed.
+//! Index-`0` lock used in `TableMode::Tree` and `TableMode::LazyTree` to keep the tree column fixed.
 //!
 //! `gtk::ColumnView` exposes only a view-wide `reorderable` property and no
 //! per-column lock flag. [`PinnedColumn`] enforces three invariants:
