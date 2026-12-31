@@ -409,11 +409,13 @@ and captures the complete user view state:
 active ``TableWidth`` policy so the sole-expander rule holds after restore,
 expands saved branches top-down before selecting ``selected_rows``, and
 restores ``hadjustment`` / ``vadjustment`` only once GTK has allocated the
-view and each adjustment reports a real ``page_size``. Scroll restoration
-polls with a short ``timeout_add_local_once`` until each axis is ready
+view, updated the adjustments for the restored expansion state, and each
+adjustment reports a real ``page_size``. Scroll restoration polls with a
+short ``timeout_add_local_once`` until each axis reports the same
+``(upper, page_size)`` on consecutive polls and the restored value sticks
 (bounded retries, so a never-realized view does not poll forever), because
-a single idle tick fires before allocation, when ``page_size`` is still 0
-and the clamp would degenerate to the full content width.
+an early tick can fire before allocation or before a tree expansion/collapse
+updates the vertical extent, causing the clamp to use a stale upper bound.
 
 Table Width: ``TableWidth`` and ``set_table_width``
 ----------------------------------------------------

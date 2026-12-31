@@ -1984,53 +1984,61 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> TreeTable<T, Id
         self.set_table_width(current);
 
         // Restore scroll offsets only once GTK has allocated the view and
-        // reported a real `page_size` for each adjustment. A single idle tick
-        // fires before realize/allocation, when `page_size` is still 0 and
-        // the clamp degenerates to the full content width (e.g. 1575.0). Poll
-        // with a short timeout until each axis is ready, bounded so a
-        // never-realized view does not poll forever.
+        // updated the adjustments for any expansion/collapse done above.
+        // A timeout that fires before layout can still observe a stale
+        // `upper` (notably in `Tree` mode, where expanding or collapsing a
+        // branch changes the content height on the next layout pass). Keep
+        // re-applying the target until each axis has reported the same
+        // `(upper, page_size)` on consecutive polls and the value stuck, with
+        // bounded retries so a never-realized view does not poll forever.
+        fn axis_config(adj: &gtk::Adjustment) -> (f64, f64) {
+            (adj.upper(), adj.page_size())
+        }
+
+        fn config_close(a: (f64, f64), b: (f64, f64)) -> bool {
+            (a.0 - b.0).abs() < 0.5 && (a.1 - b.1).abs() < 0.5
+        }
+
+        fn restore_axis(
+            adj: Option<gtk::Adjustment>,
+            target: f64,
+            last_config: &mut Option<(f64, f64)>,
+        ) -> bool {
+            let Some(adj) = adj else {
+                *last_config = None;
+                return false;
+            };
+            if adj.page_size() <= 0.0 {
+                *last_config = None;
+                return false;
+            }
+            let cfg = axis_config(&adj);
+            let max = (cfg.0 - cfg.1).max(adj.lower());
+            let desired = target.clamp(adj.lower(), max);
+            adj.set_value(desired);
+            let settled = last_config.is_some_and(|prev| config_close(prev, cfg))
+                && (adj.value() - desired).abs() < 0.5;
+            *last_config = Some(cfg);
+            settled
+        }
+
         fn restore_scroll(
             view_weak: &glib::WeakRef<gtk::ColumnView>,
             target_h: f64,
             target_v: f64,
-            pending_h: bool,
-            pending_v: bool,
+            mut last_h: Option<(f64, f64)>,
+            mut last_v: Option<(f64, f64)>,
             remaining: u32,
         ) {
             let Some(view) = view_weak.upgrade() else {
                 return;
             };
-            let mut pending_h = pending_h;
-            let mut pending_v = pending_v;
-            if pending_h
-                && let Some(hadj) = view.hadjustment()
-                && hadj.page_size() > 0.0
-            {
-                let max_h = (hadj.upper() - hadj.page_size()).max(hadj.lower());
-                hadj.set_value(target_h.clamp(hadj.lower(), max_h));
-                pending_h = false;
-            }
-            if pending_v
-                && let Some(vadj) = view.vadjustment()
-                && vadj.page_size() > 0.0
-            {
-                let max_v = (vadj.upper() - vadj.page_size()).max(vadj.lower());
-                vadj.set_value(target_v.clamp(vadj.lower(), max_v));
-                pending_v = false;
-            }
-            if !pending_h && !pending_v {
+            let done_h = restore_axis(view.hadjustment(), target_h, &mut last_h);
+            let done_v = restore_axis(view.vadjustment(), target_v, &mut last_v);
+            if done_h && done_v {
                 return;
             }
             if remaining == 0 {
-                // Best-effort: apply whatever adjustments exist now.
-                if pending_h && let Some(hadj) = view.hadjustment() {
-                    let max_h = (hadj.upper() - hadj.page_size()).max(hadj.lower());
-                    hadj.set_value(target_h.clamp(hadj.lower(), max_h));
-                }
-                if pending_v && let Some(vadj) = view.vadjustment() {
-                    let max_v = (vadj.upper() - vadj.page_size()).max(vadj.lower());
-                    vadj.set_value(target_v.clamp(vadj.lower(), max_v));
-                }
                 return;
             }
             let view_weak = view_weak.clone();
@@ -2039,20 +2047,19 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> TreeTable<T, Id
                     &view_weak,
                     target_h,
                     target_v,
-                    pending_h,
-                    pending_v,
+                    last_h,
+                    last_v,
                     remaining - 1,
                 );
             });
         }
-        restore_scroll(
-            &self.inner.view.downgrade(),
-            memento.hadjustment,
-            memento.vadjustment,
-            true,
-            true,
-            40,
-        );
+
+        let view_weak = self.inner.view.downgrade();
+        let target_h = memento.hadjustment;
+        let target_v = memento.vadjustment;
+        glib::timeout_add_local_once(std::time::Duration::from_millis(50), move || {
+            restore_scroll(&view_weak, target_h, target_v, None, None, 40);
+        });
     }
 
     /// Backward-compatible alias for [`Self::snapshot_memento`].

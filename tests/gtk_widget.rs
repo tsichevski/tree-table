@@ -663,6 +663,95 @@ fn test_single_selection_tree_memento_restore_and_clear() {
     assert!(restored.selected_row_ids().is_empty());
 }
 
+fn test_tree_vertical_scroll_restore_after_expansion() {
+    let children = gio::ListStore::new::<TestNode>();
+    for i in 0..40_u64 {
+        children.append(&TestNode::with_id(100 + i, &format!("child-{i}"), None));
+    }
+    let root = gio::ListStore::new::<TestNode>();
+    root.append(&TestNode::with_id(1, "branch", Some(children)));
+
+    let table = TreeTable::with_row_id(
+        root,
+        TableMode::Tree {
+            children: Box::new(|node: &TestNode| node.children().map(|s| s.upcast())),
+        },
+        SelectionMode::Single,
+        make_specs(),
+        |node: &TestNode| node.id(),
+    );
+
+    let scroller = gtk::ScrolledWindow::builder()
+        .min_content_width(200)
+        .max_content_width(200)
+        .min_content_height(160)
+        .max_content_height(160)
+        .child(table.widget())
+        .build();
+    scroller.set_propagate_natural_width(false);
+    scroller.set_propagate_natural_height(false);
+    let win = gtk::Window::builder()
+        .default_width(200)
+        .default_height(160)
+        .resizable(false)
+        .child(&scroller)
+        .build();
+    win.present();
+    drain_idle();
+
+    table.set_expanded_row_ids(&[1]);
+    drain_idle();
+    let vadj = table.widget().vadjustment().expect("vadjustment");
+    wait_until(
+        || vadj.page_size() > 0.0 && vadj.upper() - vadj.page_size() > 200.0,
+        std::time::Duration::from_secs(3),
+    );
+    vadj.set_value(120.0);
+    drain_idle();
+    let target = vadj.value();
+    assert!(
+        (target - 120.0).abs() < 1.0,
+        "target should be well down the tree: {target}"
+    );
+    let memento = table.snapshot_memento();
+    assert_eq!(memento.expanded_rows, vec![1]);
+
+    // Restore into the same realized table after collapsing its only branch.
+    // When `apply_memento` expands the branch the view's adjustment still
+    // reports the collapsed upper until layout runs, so restoration must not
+    // clamp against that stale upper and stop.
+    table.set_expanded_row_ids(&[]);
+    table.widget().vadjustment().unwrap().set_value(0.0);
+    assert!(
+        wait_until(
+            || vadj.upper() - vadj.page_size() < 1.0,
+            std::time::Duration::from_secs(3),
+        ),
+        "collapsed tree should shrink its vertical extent before restore"
+    );
+    table.apply_memento(&memento);
+
+    let restored = wait_until(
+        || {
+            table
+                .widget()
+                .vadjustment()
+                .is_some_and(|adj| (adj.value() - target).abs() < 1.0)
+        },
+        std::time::Duration::from_secs(3),
+    );
+    if !restored {
+        let adj = table.widget().vadjustment().expect("vadjustment");
+        eprintln!(
+            "tree scroll restore failed: target={target} value={} upper={} page={}",
+            adj.value(),
+            adj.upper(),
+            adj.page_size()
+        );
+    }
+    assert!(restored, "tree vertical scroll should restore to {target}");
+    win.close();
+}
 fn test_scroll_restore_clamps_to_allocated_page() {
     // Regression: restoring a large `hadjustment` before allocation used to
     // set the value to the full content width (1575.0) because `page_size`
@@ -2467,6 +2556,7 @@ fn main() {
     test_live_store_mutations_and_empty_branches();
     test_row_id_selection_and_memento_roundtrip();
     test_single_selection_tree_memento_restore_and_clear();
+    test_tree_vertical_scroll_restore_after_expansion();
     test_scroll_restore_clamps_to_allocated_page();
     test_row_activation_and_link_column();
     test_table_width_expand_and_fixed();
