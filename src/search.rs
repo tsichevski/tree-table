@@ -1,18 +1,18 @@
 //! Search query normalization, Unicode-aware matching, highlight ranges, and
-//! the shared transient [`SearchState`] used by [`crate::TreeTable`].
+//! the shared transient search state used by [`crate::TreeTable`].
 //!
 //! [`SearchQuery`] normalizes a caller query once by trimming surrounding
 //! whitespace and folding it for case-insensitive matching. An empty normalized
-//! query is the inactive-search sentinel: [`matches`] returns `false` and
+//! query is the inactive-search sentinel: [`matches()`] returns `false` and
 //! [`highlight_ranges`] returns an empty vector.
 //!
-//! [`SearchState`] holds the non-GTK-specific transient state for an active
-//! search: the registered cell binders, filters, watched models, and the
-//! subtree-match cache. [`TableMode::LazyFlat`](crate::spec::TableMode::LazyFlat)
+//! The crate-internal `SearchState` holds the non-GTK-specific transient state
+//! for an active search: the registered cell binders, filters, watched models,
+//! and the subtree-match cache. [`TableMode::LazyFlat`](crate::spec::TableMode::LazyFlat)
 //! filters its virtual rows directly in [`crate::TreeTable`] by scanning the
-//! paged items through this state's row matcher. [`TableMode::LazyTree`](crate::spec::TableMode::LazyTree)
+//! paged items through the state's row matcher. [`TableMode::LazyTree`](crate::spec::TableMode::LazyTree)
 //! traverses unexpanded children through the `search_children` callback the
-//! caller supplies (see [`crate::model::LazyTreeHooks`]); without one, only
+//! caller supplies (see the crate-internal `LazyTreeHooks`); without one, only
 //! root and currently loaded rows are matched.
 //!
 //! Matching is Unicode-aware. Case folding can expand a source character into

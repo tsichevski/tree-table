@@ -5,8 +5,8 @@
 //! - **`PhantomData<fn() -> T>`**: Using a function-pointer marker tells the
 //!   compiler `TreeTable<T, Id, R>` relates to `T` without requiring `T: Clone`.
 //! - **Ordering of setup**: All columns and per-column sorters are appended
-//!   before calling [`bind_model`], because `gtk::ColumnView::sorter()` tracks
-//!   the sorters attached to its columns.
+//!   before calling [`crate::bind_model`], because `gtk::ColumnView::sorter()`
+//!   tracks the sorters attached to its columns.
 //! - **Cell recycling (`SignalListItemFactory`)**:
 //!   1. `connect_setup` allocates the cell widget (wrapped in `gtk::TreeExpander`
 //!      only for column `0` in `TableMode::Tree` and `TableMode::LazyTree`).
@@ -43,7 +43,8 @@ type CellBindings = std::rc::Rc<
 
 use crate::model::{
     CellRefreshFn, ChildrenCallback, LazyTreeHooks, SearchExtractor, SearchState,
-    bind_lazy_tree_with_search, bind_model_with_search, extract_item, extract_row,
+    bind_lazy_tree_with_search, bind_model_with_search, build_lazy_tree_callbacks, extract_item,
+    extract_row,
 };
 use crate::pin::PinnedColumn;
 use crate::search::{SearchQuery, highlight_ranges};
@@ -557,6 +558,36 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> TreeTableInner<
         obj.downcast::<gtk::TreeListRow>().ok()
     }
 
+    /// Collapse expanded branches that do not match `wanted` (walking
+    /// backwards so collapsing a parent does not shift earlier indices), then
+    /// expand matching branches top-down so nested subtrees open cleanly.
+    /// Expanding a parent inserts its children immediately after it, so the
+    /// forward pass also visits nested branches in a single sweep.
+    fn apply_expansion(&self, wanted: &dyn Fn(&gtk::TreeListRow) -> bool) {
+        let list = self.selection.upcast_ref::<gio::ListModel>();
+        let mut pos = gio::prelude::ListModelExt::n_items(list);
+        while pos > 0 {
+            pos -= 1;
+            if let Some(row) = self.tree_list_row_at(pos)
+                && row.is_expanded()
+                && !wanted(&row)
+            {
+                row.set_expanded(false);
+            }
+        }
+        let mut idx = 0;
+        while idx < gio::prelude::ListModelExt::n_items(list) {
+            if let Some(row) = self.tree_list_row_at(idx)
+                && row.is_expandable()
+                && !row.is_expanded()
+                && wanted(&row)
+            {
+                row.set_expanded(true);
+            }
+            idx += 1;
+        }
+    }
+
     /// Inner equivalent of [`TreeTable::clear_search`], restoring the
     /// pre-search expansion snapshot for tree mode.
     fn clear_search_inner(&self) {
@@ -578,8 +609,6 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> TreeTableInner<
     }
 
     fn restore_expansion_inner(&self, snapshot: ExpansionSnapshot<R>) {
-        let list = self.selection.upcast_ref::<gio::ListModel>();
-        let n = gio::prelude::ListModelExt::n_items(list);
         let wanted_row = |row: &gtk::TreeListRow| -> bool {
             match &snapshot {
                 ExpansionSnapshot::RowIds(ids) => {
@@ -595,37 +624,13 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> TreeTableInner<
                     .is_some_and(|item| items.iter().any(|i| i.as_ptr() == item.as_ptr())),
             }
         };
-        // Collapse unwanted expansions backwards so parent collapses do
-        // not shift earlier indices.
-        let mut pos = n;
-        while pos > 0 {
-            pos -= 1;
-            if let Some(row) = self.tree_list_row_at(pos)
-                && row.is_expanded()
-                && !wanted_row(&row)
-            {
-                row.set_expanded(false);
-            }
-        }
-        // Expand wanted branches top-down so nested subtrees open cleanly.
-        let mut idx = 0;
-        while idx < gio::prelude::ListModelExt::n_items(list) {
-            if let Some(row) = self.tree_list_row_at(idx)
-                && row.is_expandable()
-                && !row.is_expanded()
-                && wanted_row(&row)
-            {
-                row.set_expanded(true);
-            }
-            idx += 1;
-        }
+        self.apply_expansion(&wanted_row);
     }
 
     /// Handles a `Menu` / `Shift+F10` key press (presenting a context menu
     /// for the focused or selected row), tree navigation keys in tree mode
     /// (`Right`/`Left`), and `Escape` (clearing an active search). Returns
     /// `glib::Propagation::Stop` when the key was consumed.
-    #[allow(deprecated)]
     fn on_context_key(
         &self,
         key: gtk::gdk::Key,
@@ -693,13 +698,13 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> TreeTableInner<
             column_id = self.column_id_in_chain(&chain);
             item_obj = self.bound_item_in_chain(&focus);
             if item_obj.is_some()
-                && let Some((fx, fy)) = focus.translate_coordinates(&self.view, 0.0, 0.0)
+                && let Some(bounds) = focus.compute_bounds(&self.view)
             {
                 rect = gtk::gdk::Rectangle::new(
-                    fx as i32,
-                    fy as i32,
-                    focus.allocated_width().max(1),
-                    focus.allocated_height().max(1),
+                    bounds.x() as i32,
+                    bounds.y() as i32,
+                    bounds.width().max(1.0) as i32,
+                    bounds.height().max(1.0) as i32,
                 );
             }
         }
@@ -994,7 +999,7 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> TreeTable<T, Id
     /// it never touches a parent `gtk::ScrolledWindow`. Callers embedding
     /// `table.widget()` in a `gtk::ScrolledWindow` must configure that scroller
     /// themselves (see the `apply_width_policy` helper in `examples/demo.rs`):
-    /// for [`TableWidth::Fixed(px)`] cap it with
+    /// for [`TableWidth::Fixed`] cap it with
     /// `set_min_content_width(px)` / `set_max_content_width(px)` and
     /// `set_propagate_natural_width(false)`, otherwise the scroller keeps the
     /// `ColumnView`'s natural width and the viewport stretches across the pane.
@@ -1082,6 +1087,17 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> TreeTable<T, Id
             !columns.is_empty(),
             "TreeTable requires at least one column"
         );
+        // Duplicate column IDs would silently corrupt memento normalization,
+        // `columns()`/`set_column_visible`/`move_column` lookups, picker
+        // widget names, and GTK column-ID sort lookups; reject them up front.
+        let mut seen_ids: HashSet<&Id> = HashSet::with_capacity(columns.len());
+        for spec in &columns {
+            assert!(
+                seen_ids.insert(&spec.id),
+                "TreeTable requires unique column ids, found duplicate: {}",
+                spec.id
+            );
+        }
 
         let is_tree = matches!(&mode, TableMode::Tree { .. } | TableMode::LazyTree { .. });
 
@@ -1106,30 +1122,11 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> TreeTable<T, Id
                 load_children,
                 search_children,
             } => {
-                let hooks = LazyTreeHooks {
-                    has_children: Rc::new(has_children),
-                    load_children: Rc::new(load_children),
-                    branch_stores: Rc::new(RefCell::new(Vec::new())),
-                    loaded_stores: Rc::new(RefCell::new(HashMap::new())),
-                };
-                let search_children = Rc::new(search_children);
-                let loaded_stores = Rc::clone(&hooks.loaded_stores);
-                let load_children = Rc::clone(&hooks.load_children);
-                let search_cb: ChildrenCallback = Rc::new(move |obj: &glib::Object| {
-                    let item = obj.downcast_ref::<T>()?;
-                    if let Some(sc) = search_children.as_deref() {
-                        return sc(item);
-                    }
-                    loaded_stores
-                        .borrow()
-                        .get(&(item.as_ptr() as usize))
-                        .and_then(|weak| weak.upgrade())
-                        .map(|store| store.upcast())
-                });
+                let (hooks, search_cb) = build_lazy_tree_callbacks(has_children, search_children);
                 Pipeline::LazyTree {
                     hooks,
                     search_cb,
-                    load_children,
+                    load_children: Rc::new(load_children),
                 }
             }
         };
@@ -1360,6 +1357,14 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> TreeTable<T, Id
     /// In tree mode ancestor rows of matching descendants are retained and
     /// automatically expanded while search is active; clearing restores the
     /// pre-search expansion state.
+    ///
+    /// # Cost
+    ///
+    /// `LazyFlat` queries scan all `total_items` rows through the chunk
+    /// loader on every call, which is O(total) per invocation and temporarily
+    /// thrashes the LRU page cache. For very large datasets, debounce the
+    /// query source (e.g. [`gtk::SearchEntry::set_search_delay`]) or page the
+    /// backend accordingly.
     pub fn set_search(&self, query: &str) {
         let normalized = SearchQuery::new(query);
         if normalized.is_empty() {
@@ -1467,42 +1472,15 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> TreeTable<T, Id
     }
 
     fn set_expanded_items(&self, wanted: &[glib::Object]) {
-        let is_wanted = |obj: &glib::Object| {
-            let ptr = obj.as_ptr();
-            wanted.iter().any(|item| item.as_ptr() == ptr)
+        let is_wanted = |row: &gtk::TreeListRow| -> bool {
+            let Some(item) = row.item() else {
+                return false;
+            };
+            wanted
+                .iter()
+                .any(|item_wanted| item_wanted.as_ptr() == item.as_ptr())
         };
-        let list = self.inner.selection.upcast_ref::<gio::ListModel>();
-
-        let mut pos = gio::prelude::ListModelExt::n_items(list);
-        while pos > 0 {
-            pos -= 1;
-            let Some(obj) = gio::prelude::ListModelExt::item(list, pos) else {
-                continue;
-            };
-            let (Some(row), _) = extract_row::<T>(&obj) else {
-                continue;
-            };
-            if row.is_expanded() && !row.item().is_some_and(|item| is_wanted(&item)) {
-                row.set_expanded(false);
-            }
-        }
-
-        if wanted.is_empty() {
-            return;
-        }
-
-        let mut idx = 0;
-        while idx < gio::prelude::ListModelExt::n_items(list) {
-            if let Some(obj) = gio::prelude::ListModelExt::item(list, idx)
-                && let (Some(row), _) = extract_row::<T>(&obj)
-                && row.is_expandable()
-                && !row.is_expanded()
-                && row.item().is_some_and(|item| is_wanted(&item))
-            {
-                row.set_expanded(true);
-            }
-            idx += 1;
-        }
+        self.inner.apply_expansion(&is_wanted);
     }
 
     fn expand_search_ancestors(&self) {
@@ -1967,42 +1945,12 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> TreeTable<T, Id
             return;
         };
         let wanted: HashSet<&R> = target_ids.iter().collect();
-        let list = self.inner.selection.upcast_ref::<gio::ListModel>();
-
-        // Collapse branches that should no longer be expanded (walk backwards so
-        // collapsing a parent does not shift earlier indices).
-        let mut pos = gio::prelude::ListModelExt::n_items(list);
-        while pos > 0 {
-            pos -= 1;
-            let Some(obj) = gio::prelude::ListModelExt::item(list, pos) else {
-                continue;
-            };
-            let (Some(list_row), Some(item)) = extract_row::<T>(&obj) else {
-                continue;
-            };
-            if list_row.is_expanded() && !wanted.contains(&extract_id(&item)) {
-                list_row.set_expanded(false);
-            }
-        }
-
-        if wanted.is_empty() {
-            return;
-        }
-
-        // Expand matching branches top-down: expanding a parent inserts its children
-        // immediately after `pos`, so the forward loop visits nested children too.
-        let mut idx = 0;
-        while idx < gio::prelude::ListModelExt::n_items(list) {
-            if let Some(obj) = gio::prelude::ListModelExt::item(list, idx)
-                && let (Some(list_row), Some(item)) = extract_row::<T>(&obj)
-                && list_row.is_expandable()
-                && !list_row.is_expanded()
-                && wanted.contains(&extract_id(&item))
-            {
-                list_row.set_expanded(true);
-            }
-            idx += 1;
-        }
+        let is_wanted = |row: &gtk::TreeListRow| -> bool {
+            row.item()
+                .and_downcast::<T>()
+                .is_some_and(|item| wanted.contains(&extract_id(&item)))
+        };
+        self.inner.apply_expansion(&is_wanted);
     }
 
     /// Captures the complete serializable view memento: column order, hidden
@@ -2247,6 +2195,10 @@ fn for_each_highlightable_widget(widget: &gtk::Widget, f: &mut impl FnMut(&gtk::
     }
 }
 
+// `ObjectExt::{data, set_data, steal_data}` are `unsafe` trait methods whose
+// safety contract is upheld here: the key is unique to this module and the
+// stored value is always a `StoredHighlightBase`.
+#[allow(unsafe_code)]
 fn ensure_label_base(label: &gtk::Label) -> Option<gtk::pango::AttrList> {
     let obj: &glib::Object = label.upcast_ref();
     let stored = unsafe {
@@ -2263,6 +2215,9 @@ fn ensure_label_base(label: &gtk::Label) -> Option<gtk::pango::AttrList> {
     base
 }
 
+// Paired with `ensure_label_base`: the same typed key and value invariants
+// apply to the `steal_data` call.
+#[allow(unsafe_code)]
 fn restore_label_base(label: &gtk::Label) {
     let obj: &glib::Object = label.upcast_ref();
     let stored = unsafe { obj.steal_data::<StoredHighlightBase>(HIGHLIGHT_BASE_KEY) };

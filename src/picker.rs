@@ -94,7 +94,17 @@ where
                 let container_up = container.clone();
                 let col_id = entry.id.clone();
                 up_btn.connect_clicked(move |_| {
-                    table_up.move_column(&col_id, idx.saturating_sub(1));
+                    // Resolve the current position from the live column order
+                    // rather than relying on the `idx` captured at build time.
+                    let min_index = usize::from(table_up.has_pinned_column());
+                    if let Some(pos) = table_up
+                        .columns()
+                        .iter()
+                        .position(|entry| entry.id == col_id)
+                        && pos > min_index
+                    {
+                        table_up.move_column(&col_id, pos - 1);
+                    }
                     populate_picker_rows(&container_up, &table_up);
                 });
             }
@@ -111,7 +121,14 @@ where
                 let container_down = container.clone();
                 let col_id = entry.id;
                 down_btn.connect_clicked(move |_| {
-                    table_down.move_column(&col_id, idx + 1);
+                    // Resolve the current position from the live column order
+                    // rather than relying on the `idx` captured at build time.
+                    let entries = table_down.columns();
+                    if let Some(pos) = entries.iter().position(|entry| entry.id == col_id)
+                        && pos + 1 < entries.len()
+                    {
+                        table_down.move_column(&col_id, pos + 1);
+                    }
                     populate_picker_rows(&container_down, &table_down);
                 });
             }

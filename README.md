@@ -2,15 +2,15 @@
 
 A unified, configurable table and tree-table widget for Rust and GTK 4 (`gtk4 = "0.11"`, `v4_12+`, Rust `edition = "2024"`).
 
-![TreeTable demo in Tree Mode](docs/images/demo-tree.png)
+![TreeTable demo in Tree Mode](https://raw.githubusercontent.com/tsichevski/tree-table/main/docs/images/demo-tree.png)
 
 *Demo in Tree Mode: expandable rows, sorted headers, hyperlink cells, selection, and live incremental search.*
 
-![TreeTable demo in Flat Mode](docs/images/demo-flat.png)
+![TreeTable demo in Flat Mode](https://raw.githubusercontent.com/tsichevski/tree-table/main/docs/images/demo-flat.png)
 
 *Demo in Flat Mode: the same column definitions render the hierarchy as a flat, sortable list.*
 
-![Column picker popover](docs/images/demo-picker.png)
+![Column picker popover](https://raw.githubusercontent.com/tsichevski/tree-table/main/docs/images/demo-picker.png)
 
 *Built-in column chooser (`build_column_picker`) in Flat Mode: toggle column visibility and reorder columns with the arrow buttons.*
 

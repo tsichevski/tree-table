@@ -54,28 +54,17 @@ pub fn extract_item<T: glib::object::IsA<glib::Object>>(obj: &glib::Object) -> O
     extract_row::<T>(obj).1
 }
 
-/// Row -> backing store pairs for branches (recorded per branch).
-type BranchStores = Rc<RefCell<Vec<(glib::WeakRef<gtk::TreeListRow>, gio::ListStore)>>>;
-
 /// Internal callback/state bundle for [`TableMode::LazyTree`].
 ///
-/// `has_children` decides (in O(1)) whether a branch row is expandable;
-/// `load_children` materializes the children of an expanded branch. The
+/// `has_children` decides (in O(1)) whether a branch row is expandable. The
 /// backing `gio::ListStore` created for every branch is recorded in
 /// `loaded_stores` as a weak reference for the search traversal of
 /// already-loaded branches; collapsed branches' stores are dropped by the
-/// tree model's own refcount cascade. `branch_stores` pairs rows with their
-/// backing stores once rows exist; it stays empty (the lifecycle resolves
-/// stores through `gtk::TreeListRow::children()` instead).
+/// tree model's own refcount cascade. Child materialization itself lives in
+/// the `TreeTable` expansion lifecycle, which resolves stores through
+/// `gtk::TreeListRow::children()` rather than a row->store map.
 pub(crate) struct LazyTreeHooks<T: glib::object::IsA<glib::Object>> {
     pub has_children: Rc<crate::spec::HasChildrenFn<T>>,
-    /// Cloned for the `TreeTable` expansion lifecycle; the struct field
-    /// itself is never read back.
-    #[allow(dead_code)]
-    pub load_children: Rc<crate::spec::ChildrenFn<T>>,
-    /// Reserved for pairing rows with their backing stores.
-    #[allow(dead_code)]
-    pub branch_stores: BranchStores,
     /// Item pointer address -> backing store for every branch created so far.
     ///
     /// Weak references: a collapsed branch's store is disposed by the tree
@@ -85,6 +74,37 @@ pub(crate) struct LazyTreeHooks<T: glib::object::IsA<glib::Object>> {
     /// item's memory address is reused later, the stale weak entry simply
     /// fails to upgrade instead of aliasing a live store.
     pub loaded_stores: Rc<RefCell<HashMap<usize, glib::WeakRef<gio::ListStore>>>>,
+}
+
+/// Builds the [`LazyTreeHooks`] bundle and the untyped children callback
+/// shared by [`bind_model`] and the `TreeTable` pipeline, so both entry
+/// points wire the lazy tree identically.
+///
+/// `search_children`, when supplied, is used for traversing unexpanded
+/// branches; otherwise the callback resolves each item's backing store
+/// through `loaded_stores` (loaded branches only).
+pub(crate) fn build_lazy_tree_callbacks<T: glib::object::IsA<glib::Object>>(
+    has_children: crate::spec::HasChildrenFn<T>,
+    search_children: Option<crate::spec::ChildrenFn<T>>,
+) -> (LazyTreeHooks<T>, ChildrenCallback) {
+    let hooks = LazyTreeHooks {
+        has_children: Rc::new(has_children),
+        loaded_stores: Rc::new(RefCell::new(HashMap::new())),
+    };
+    let search_children = Rc::new(search_children);
+    let loaded_stores = Rc::clone(&hooks.loaded_stores);
+    let children_cb: ChildrenCallback = Rc::new(move |obj: &glib::Object| {
+        let item = obj.downcast_ref::<T>()?;
+        if let Some(sc) = search_children.as_deref() {
+            return sc(item);
+        }
+        loaded_stores
+            .borrow()
+            .get(&(item.as_ptr() as usize))
+            .and_then(|weak| weak.upgrade())
+            .map(|store| store.upcast())
+    });
+    (hooks, children_cb)
 }
 
 /// Builds the selection model for `model`.
@@ -252,30 +272,10 @@ pub fn bind_model<T: glib::object::IsA<glib::Object>>(
         // otherwise only root and already-loaded rows are matched.
         TableMode::LazyTree {
             has_children,
-            load_children,
+            load_children: _,
             search_children,
         } => {
-            let hooks = LazyTreeHooks {
-                has_children: Rc::new(has_children),
-                load_children: Rc::new(load_children),
-                branch_stores: Rc::new(RefCell::new(Vec::new())),
-                loaded_stores: Rc::new(RefCell::new(HashMap::new())),
-            };
-            let search_children = Rc::new(search_children);
-            let children_cb: ChildrenCallback = {
-                let loaded_stores = Rc::clone(&hooks.loaded_stores);
-                Rc::new(move |obj: &glib::Object| {
-                    let item = obj.downcast_ref::<T>()?;
-                    if let Some(sc) = search_children.as_deref() {
-                        return sc(item);
-                    }
-                    loaded_stores
-                        .borrow()
-                        .get(&(item.as_ptr() as usize))
-                        .and_then(|weak| weak.upgrade())
-                        .map(|store| store.upcast())
-                })
-            };
+            let (hooks, children_cb) = build_lazy_tree_callbacks(has_children, search_children);
             let state = Rc::new(SearchState::new(Vec::new(), Some(children_cb)));
             bind_lazy_tree_with_search(view, root, hooks, selection_mode, state)
         }

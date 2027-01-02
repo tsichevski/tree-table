@@ -129,7 +129,10 @@ glib::wrapper! {
     /// Paged [`gio::ListModel`] with an LRU chunk cache.
     ///
     /// See the module docs for the caching strategy. Construct via
-    /// [`VirtualListModel::new`].
+    /// [`VirtualListModel::new`]. The type is unreachable outside the crate
+    /// because its module is `pub(crate)`, but the `glib::wrapper!` macro
+    /// requires the outer type to be declared `pub` (its generated
+    /// `ObjectSubclass` impl otherwise leaks a non-public associated type).
     pub struct VirtualListModel(ObjectSubclass<imp::VirtualListModel>)
         @implements gio::ListModel;
 }
@@ -138,7 +141,7 @@ impl VirtualListModel {
     /// Create a virtual list model reporting `total_items` items, loading pages
     /// of `chunk_size` via `load_chunk` and retaining at most
     /// `max_cached_chunks` pages in memory.
-    pub fn new<T: glib::object::IsA<glib::Object>>(
+    pub(crate) fn new<T: glib::object::IsA<glib::Object>>(
         total_items: u32,
         chunk_size: u32,
         max_cached_chunks: usize,
@@ -160,7 +163,7 @@ impl VirtualListModel {
     }
 
     /// Drop all cached chunks and notify listeners that the whole range changed.
-    pub fn invalidate_cache(&self) {
+    pub(crate) fn invalidate_cache(&self) {
         self.imp().cache.borrow_mut().clear();
         let len = gio::prelude::ListModelExt::n_items(self);
         if len > 0 {
@@ -170,7 +173,7 @@ impl VirtualListModel {
 
     /// Update the reported total item count, dropping all cached chunks and
     /// any active filter, and notifying listeners of the change.
-    pub fn set_total_items(&self, new_total: u32) {
+    pub(crate) fn set_total_items(&self, new_total: u32) {
         let old_len = gio::prelude::ListModelExt::n_items(self);
         self.imp().cache.borrow_mut().clear();
         *self.imp().filter.borrow_mut() = None;

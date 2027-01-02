@@ -22,6 +22,9 @@
 //! G_DEBUG=fatal-criticals xvfb-run -a cargo test --test gtk_widget
 //! ```
 
+// Test-only FFI helpers emit and look up GObject signals directly.
+#![allow(unsafe_code)]
+
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -1884,7 +1887,6 @@ fn make_ctx_table(
     (root, table)
 }
 
-#[allow(deprecated)]
 fn test_context_menu_right_click_selects_and_reports_target() {
     let (_root, table) = make_ctx_table(&["alpha", "beta", "gamma"], SelectionMode::Single);
     #[allow(clippy::type_complexity)]
@@ -1904,7 +1906,7 @@ fn test_context_menu_right_click_selects_and_reports_target() {
     let win = gtk::Window::builder().child(table.widget()).build();
     win.present();
     drain_idle();
-    let y = table.widget().allocated_height().min(200) as f64 * 0.5;
+    let y = table.widget().height().min(200) as f64 * 0.5;
     emit_secondary_press(table.widget(), 10.0, y);
     drain_idle();
 
@@ -1929,7 +1931,6 @@ fn test_context_menu_right_click_selects_and_reports_target() {
     win.close();
 }
 
-#[allow(deprecated)]
 fn test_context_menu_right_click_empty_space_reports_none() {
     let (_root, table) = make_ctx_table(&["only"], SelectionMode::Single);
     let seen: Rc<RefCell<Vec<(bool, bool)>>> = Rc::new(RefCell::new(Vec::new()));
@@ -1950,11 +1951,7 @@ fn test_context_menu_right_click_empty_space_reports_none() {
     win.present();
     drain_idle();
     // Click far below the single row, on empty space.
-    emit_secondary_press(
-        table.widget(),
-        10.0,
-        table.widget().allocated_height() as f64 - 5.0,
-    );
+    emit_secondary_press(table.widget(), 10.0, table.widget().height() as f64 - 5.0);
     drain_idle();
     assert_eq!(
         seen.borrow().as_slice(),
@@ -1964,7 +1961,6 @@ fn test_context_menu_right_click_empty_space_reports_none() {
     win.close();
 }
 
-#[allow(deprecated)]
 fn test_context_menu_shift_f10_targets_focused_row() {
     let (_root, table) = make_ctx_table(&["one", "two"], SelectionMode::Single);
     let seen: Rc<RefCell<Vec<Option<String>>>> = Rc::new(RefCell::new(Vec::new()));
@@ -2036,7 +2032,6 @@ fn test_toggle_row_id_expanded_flat_returns_none() {
     assert!(!table.is_row_id_expanded(&1));
 }
 
-#[allow(deprecated)]
 fn test_keyboard_right_left_tree_navigation() {
     let (_root, table) = make_tree_table();
     let win = gtk::Window::builder().child(table.widget()).build();
@@ -2101,7 +2096,6 @@ fn test_keyboard_escape_clears_search() {
     win.close();
 }
 
-#[allow(deprecated)]
 fn test_context_menu_toggle_expand_action() {
     let (_root, table) = make_tree_table();
     let table_for_ctx = table.clone();
@@ -2272,6 +2266,24 @@ fn test_context_menu_toggle_expand_via_popover() {
     );
     assert_eq!(table.expanded_row_ids(), vec![1]);
     win.close();
+}
+
+fn test_duplicate_column_ids_rejected_at_construction() {
+    // Duplicate column IDs would silently corrupt memento normalization,
+    // column lookups, and picker widget names, so construction must reject
+    // them. `harness = false` has no `#[should_panic]`, so catch the panic.
+    let root = gio::ListStore::new::<TestNode>();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let specs = vec![
+            make_col("dup", "Dup", false),
+            make_col("dup", "Dup Again", false),
+        ];
+        TreeTable::with_selection(root, TableMode::Flat, SelectionMode::Single, specs)
+    }));
+    assert!(
+        result.is_err(),
+        "duplicate column ids must be rejected at construction"
+    );
 }
 
 fn test_context_menu_weak_handle_lets_table_drop() {
@@ -2683,6 +2695,7 @@ fn main() {
     test_context_menu_toggle_expand_via_popover();
     test_context_menu_toggle_expand_via_model_button();
     test_context_menu_weak_handle_lets_table_drop();
+    test_duplicate_column_ids_rejected_at_construction();
     test_lazy_tree_load_on_expand_and_drop_on_collapse();
     test_lazy_tree_remembers_nested_expansion_ids();
     test_lazy_flat_chunk_paging_and_eviction();

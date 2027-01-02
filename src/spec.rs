@@ -260,6 +260,13 @@ pub struct ColumnSpec<T: glib::object::IsA<glib::Object>, Id: ColumnId = String>
     /// Factory callback allocating an unbound widget for a cell slot.
     pub make_cell: MakeCellFn,
     /// Factory callback populating a cell widget from a bound `&T` item.
+    ///
+    /// Prefer `gtk::Label::set_text` / `set_markup` over direct attribute
+    /// manipulation: while search highlighting is in use, the crate
+    /// snapshots a label's attribute list the first time it highlights and
+    /// restores from that snapshot when the highlight clears, so caller
+    /// mutations made through `gtk::Label::set_attributes` after the first
+    /// highlight can be clobbered.
     pub bind_cell: BindCellFn<T>,
 }
 
@@ -395,7 +402,7 @@ pub struct TableStyle {
 
 /// Complete serializable view memento: column layout, explicit column widths,
 /// sort state, expanded branches, selected domain row IDs, and scroll offsets.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TableMemento<Id: ColumnId = String, R: RowId = ()> {
     /// Column IDs ordered left-to-right.
     pub column_order: Vec<Id>,
@@ -420,6 +427,26 @@ pub struct TableMemento<Id: ColumnId = String, R: RowId = ()> {
     /// Vertical scroll offset (`GtkScrollable:vadjustment` value).
     #[serde(default)]
     pub vadjustment: f64,
+}
+
+impl<Id: ColumnId, R: RowId> Default for TableMemento<Id, R> {
+    fn default() -> Self {
+        Self {
+            column_order: Vec::new(),
+            hidden_columns: Vec::new(),
+            column_widths: Vec::new(),
+            sort_column: None,
+            // `true` matches the ascending convention used everywhere else
+            // (e.g. an unsorted `ColumnView` reports ascending), so a
+            // hand-built memento that sets `sort_column` but leaves the
+            // direction unset sorts ascending instead of descending.
+            sort_ascending: true,
+            expanded_rows: Vec::new(),
+            selected_rows: Vec::new(),
+            hadjustment: 0.0,
+            vadjustment: 0.0,
+        }
+    }
 }
 
 /// Backward-compatible alias for layout-only mementos without domain row IDs.

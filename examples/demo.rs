@@ -1056,7 +1056,10 @@ fn build_ui(app: &gtk::Application) {
 
     let search_entry = gtk::SearchEntry::builder()
         .placeholder_text("Incremental search (try: pipeline, rs, alice)")
-        .search_delay(0)
+        // Debounce keystrokes: a `LazyFlat` query scans all 50,000 virtual
+        // rows through the chunk loader, so firing on every keystroke would
+        // thrash the LRU page cache and stutter. 150 ms keeps it responsive.
+        .search_delay(150)
         .hexpand(true)
         .build();
     search_entry.set_tooltip_text(Some(concat!(

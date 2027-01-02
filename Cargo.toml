@@ -16,7 +16,7 @@ exclude = [
 
 [package.metadata.docs.rs]
 all-features = true
-rustdoc-args = ["--cfg", "docsrs"]
+rustdoc-args = ["--cfg", "docsrs", "-D", "warnings"]
 
 [dependencies]
 gtk = { package = "gtk4", version = "0.11", features = ["v4_12"] }
@@ -26,4 +26,10 @@ serde = { version = "1", features = ["derive"] }
 name = "gtk_widget"
 harness = false
 
-[lints]
+[lints.rust]
+unsafe_code = "warn"
+missing_docs = "warn"
+
+[lints.clippy]
+todo = "warn"
+dbg_macro = "warn"
