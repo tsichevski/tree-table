@@ -1146,9 +1146,17 @@ fn build_ui(app: &gtk::Application) {
     let wire_table_signals = {
         let status = status.clone();
         move |table: &TreeTable<DemoItem, String, u64>, sel_mode: SelectionMode, is_tree: bool| {
-            let table_for_sel = table.clone();
+            // The handler lives on the selection model, which the table's
+            // inner state owns, so capturing a strong `TreeTable` handle
+            // here would form an Rc cycle (handler -> table -> inner ->
+            // handler) and leak the table on every rebuild. A weak handle
+            // upgrades exactly while the table is alive.
+            let table_for_sel = table.downgrade();
             let status_for_sel = status.clone();
             table.selection().connect_selection_changed(move |_, _, _| {
+                let Some(table_for_sel) = table_for_sel.upgrade() else {
+                    return;
+                };
                 let ids = table_for_sel.selected_row_ids();
                 let text = match sel_mode {
                     SelectionMode::Single => match table_for_sel.selected_item() {
@@ -1176,10 +1184,14 @@ fn build_ui(app: &gtk::Application) {
             });
 
             let status_for_ctx = status.clone();
-            // The handler must outlive this call, so capture an owned
-            // handle (TreeTable is an Rc-backed handle) rather than `table`.
-            let table_for_ctx = table.clone();
+            // The handler is stored inside the table's own state, and its
+            // action group is inserted on the table's `gtk::ColumnView`,
+            // so capturing a strong `TreeTable` handle anywhere in these
+            // closures would form an Rc cycle and leak the table on every
+            // rebuild. Capture weak handles instead.
+            let table_for_ctx = table.downgrade();
             table.connect_context_menu(move |target: ContextMenuTarget<'_, DemoItem, String>| {
+                let table_for_ctx = table_for_ctx.upgrade()?;
                 let Some(item) = target.item else {
                     let menu = gio::Menu::new();
                     menu.append(Some("No row under pointer"), None::<&str>);
@@ -1200,9 +1212,11 @@ fn build_ui(app: &gtk::Application) {
                     gio::SimpleAction::new("toggle_expand", None::<&glib::VariantTy>);
                 toggle_expand.set_enabled(is_branch);
                 {
-                    let table_for_toggle = table_for_ctx.clone();
+                    let table_for_toggle = table_for_ctx.downgrade();
                     toggle_expand.connect_activate(move |_, _| {
-                        table_for_toggle.toggle_row_id_expanded(&id);
+                        if let Some(table) = table_for_toggle.upgrade() {
+                            table.toggle_row_id_expanded(&id);
+                        }
                     });
                 }
                 actions.add_action(&toggle_expand);

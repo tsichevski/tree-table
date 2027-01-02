@@ -380,6 +380,17 @@ selection is exclusive.
        Some(ContextMenu::with_actions(menu.upcast(), actions.upcast()))
    });
 
+.. note::
+
+   Avoid capturing the ``TreeTable`` handle itself in the handler. The
+   handler is stored in the table's own state, so a strong capture forms an
+   ``Rc`` reference cycle (handler → table → inner state → handler) and the
+   table — including its per-instance CSS provider — is never dropped. Call
+   ``table.downgrade()`` and upgrade the returned ``WeakTreeTable`` inside
+   the callback instead. The same rule applies to handlers you connect to
+   ``table.selection()`` or ``table.widget()`` yourself, and to action
+   groups registered through ``ContextMenu::with_actions``.
+
 Persisting View State with ``TableMemento``
 -------------------------------------------
 

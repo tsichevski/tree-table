@@ -2274,6 +2274,39 @@ fn test_context_menu_toggle_expand_via_popover() {
     win.close();
 }
 
+fn test_context_menu_weak_handle_lets_table_drop() {
+    // Regression (Rc cycle): a context-menu handler capturing a strong
+    // `TreeTable` handle kept the table alive forever (handler -> table ->
+    // inner state -> handler), leaking the table and its display-wide CSS
+    // provider. The weak handle from `TreeTable::downgrade` must not keep
+    // the table alive: once the last strong handle drops, the inner state —
+    // and the handler stored inside it — is gone.
+    let (_root, table) = make_ctx_table(&["alpha", "beta"], SelectionMode::Single);
+    let weak = table.downgrade();
+    let weak_for_handler = weak.clone();
+    table.connect_context_menu(move |_target: ContextMenuTarget<'_, TestNode, String>| {
+        let _table = weak_for_handler.upgrade()?;
+        let menu = gio::Menu::new();
+        menu.append_item(&gio::MenuItem::new(Some("Action"), None::<&str>));
+        Some(ContextMenu::new(menu.upcast()))
+    });
+
+    // While the table is alive, the weak handle upgrades.
+    assert_eq!(weak.strong_count(), 1);
+    assert!(
+        weak.upgrade().is_some(),
+        "weak handle upgrades while the table is alive"
+    );
+
+    drop(table);
+    drain_idle();
+    assert_eq!(weak.strong_count(), 0);
+    assert!(
+        weak.upgrade().is_none(),
+        "table must drop once the last strong handle goes away, even with a context-menu handler registered"
+    );
+}
+
 // --- Lazy loading (Stage 5) -----------------------------------------------
 
 fn test_lazy_tree_load_on_expand_and_drop_on_collapse() {
@@ -2649,6 +2682,7 @@ fn main() {
     test_context_menu_toggle_expand_action();
     test_context_menu_toggle_expand_via_popover();
     test_context_menu_toggle_expand_via_model_button();
+    test_context_menu_weak_handle_lets_table_drop();
     test_lazy_tree_load_on_expand_and_drop_on_collapse();
     test_lazy_tree_remembers_nested_expansion_ids();
     test_lazy_flat_chunk_paging_and_eviction();

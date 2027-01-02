@@ -892,6 +892,66 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> Clone for TreeT
     }
 }
 
+/// A weak reference to a [`TreeTable`], obtained via [`TreeTable::downgrade`].
+///
+/// # Why This Exists: Breaking Callback Reference Cycles
+///
+/// Callbacks registered on the table — [`TreeTable::connect_context_menu`],
+/// and handlers you connect to [`TreeTable::selection`] or
+/// [`TreeTable::widget`] yourself — are stored by GTK objects that the
+/// table's inner state owns (directly or through the `gtk::ColumnView`).
+/// Capturing a strong [`TreeTable`] handle in such a callback closes an
+/// `Rc` reference cycle:
+///
+/// ```text
+/// TreeTable ──▶ TreeTableInner ──▶ GObject (selection / view / handler slot)
+///    ▲                                    │
+///    └────────── callback closure ◀───────┘
+/// ```
+///
+/// Neither side is ever dropped: the table, its model items, and its
+/// per-instance display-wide `gtk::CssProvider` all leak (and
+/// [`TreeTable`]'s `Drop` cleanup never runs).
+///
+/// Capture a `WeakTreeTable` instead. It upgrades successfully exactly
+/// while at least one strong handle is alive and cannot keep the table
+/// alive by itself.
+pub struct WeakTreeTable<T: glib::object::IsA<glib::Object>, Id: ColumnId = String, R: RowId = ()> {
+    inner: std::rc::Weak<TreeTableInner<T, Id, R>>,
+    _marker: PhantomData<fn() -> T>,
+}
+
+impl<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> Clone for WeakTreeTable<T, Id, R> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            _marker: PhantomData,
+        }
+    }
+}
+
+impl<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> WeakTreeTable<T, Id, R> {
+    /// Reconstructs a strong [`TreeTable`] handle when at least one still
+    /// exists, or returns `None` once every strong handle has been dropped.
+    pub fn upgrade(&self) -> Option<TreeTable<T, Id, R>> {
+        let inner = self.inner.upgrade()?;
+        Some(TreeTable {
+            inner,
+            _marker: PhantomData,
+        })
+    }
+
+    /// Returns the number of strong [`TreeTable`] handles currently alive.
+    pub fn strong_count(&self) -> usize {
+        self.inner.strong_count()
+    }
+
+    /// Returns `true` while at least one strong [`TreeTable`] handle is alive.
+    pub fn is_alive(&self) -> bool {
+        self.inner.strong_count() > 0
+    }
+}
+
 impl<T: glib::object::IsA<glib::Object>, Id: ColumnId> TreeTable<T, Id, ()> {
     /// Creates a new table with [`SelectionMode::Single`] and no domain row-ID extractor.
     pub fn new(root: gio::ListStore, mode: TableMode<T>, columns: Vec<ColumnSpec<T, Id>>) -> Self {
@@ -1262,12 +1322,31 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> TreeTable<T, Id
         &self.inner.view
     }
 
+    /// Creates a [`WeakTreeTable`] handle that does not keep this table alive.
+    ///
+    /// Use it inside callbacks the table itself stores — notably
+    /// [`Self::connect_context_menu`] — to avoid the `Rc` reference cycle
+    /// that a strong handle capture would create. See [`WeakTreeTable`] for
+    /// the details.
+    pub fn downgrade(&self) -> WeakTreeTable<T, Id, R> {
+        WeakTreeTable {
+            inner: Rc::downgrade(&self.inner),
+            _marker: PhantomData,
+        }
+    }
+
     /// Returns the currently presented context-menu popover, if one is open.
     pub fn active_context_popover(&self) -> Option<gtk::PopoverMenu> {
         self.inner.active_popover.borrow().clone()
     }
 
     /// Returns the active `gtk::SelectionModel` (`SingleSelection` or `MultiSelection`).
+    ///
+    /// Handlers connected to the returned model are stored on a GObject the
+    /// table's inner state owns, so capturing a strong [`TreeTable`] handle
+    /// in one creates the same kind of `Rc` cycle as
+    /// [`TreeTable::connect_context_menu`]; capture a
+    /// [`TreeTable::downgrade`] handle ([`WeakTreeTable`]) instead.
     pub fn selection(&self) -> &gtk::SelectionModel {
         &self.inner.selection
     }
@@ -1495,6 +1574,16 @@ impl<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: RowId> TreeTable<T, Id
     /// selected row (including one in a multi-selection) keeps the
     /// existing selection, and clicks on empty space leave the
     /// selection untouched.
+    ///
+    /// # Reference cycles
+    ///
+    /// The callback is stored inside the table's own state, so capturing a
+    /// strong [`TreeTable`] handle in it creates an `Rc` cycle
+    /// (callback → table → inner state → callback) that prevents the table
+    /// — and its per-instance CSS provider — from ever being dropped.
+    /// Capture a [`TreeTable::downgrade`] handle ([`WeakTreeTable`]) instead
+    /// and upgrade it inside the callback; see [`WeakTreeTable`] for the
+    /// full explanation.
     pub fn connect_context_menu<F, M>(&self, f: F)
     where
         F: Fn(ContextMenuTarget<'_, T, Id>) -> Option<M> + 'static,

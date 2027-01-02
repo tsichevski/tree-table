@@ -44,4 +44,6 @@ pub use spec::{
     LoadChunkFn, MakeCellFn, RowId, RowIdFn, SearchTextFn, SelectionMode, TableConfig,
     TableMemento, TableMode, TableStyle, TableWidth, ignore_search_highlight,
 };
-pub use widget::{ColumnEntry, NormalizedLayout, TreeTable, normalize_layout, render_table_css};
+pub use widget::{
+    ColumnEntry, NormalizedLayout, TreeTable, WeakTreeTable, normalize_layout, render_table_css,
+};
