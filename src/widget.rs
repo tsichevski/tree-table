@@ -856,6 +856,7 @@ fn on_lazy_expanded_notify<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: 
                 candidate.set_expanded(true);
             }
         }
+        inner.search.refresh_after_structure_change();
     } else {
         // Child branches are disposed by the tree model's own refcount
         // cascade (the branch stores are held weakly in `loaded_stores`),
@@ -879,6 +880,7 @@ fn on_lazy_expanded_notify<T: glib::object::IsA<glib::Object>, Id: ColumnId, R: 
                 .borrow_mut()
                 .retain(|x| *x != id);
         }
+        inner.search.refresh_after_structure_change();
     }
 }
 

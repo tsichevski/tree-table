@@ -1148,6 +1148,7 @@ fn build_ui(app: &gtk::Application) {
 
     let wire_table_signals = {
         let status = status.clone();
+        let search_status = search_status.clone();
         move |table: &TreeTable<DemoItem, String, u64>, sel_mode: SelectionMode, is_tree: bool| {
             // The handler lives on the selection model, which the table's
             // inner state owns, so capturing a strong `TreeTable` handle
@@ -1184,6 +1185,30 @@ fn build_ui(app: &gtk::Application) {
                     }
                 };
                 set_status_text(&status_for_sel, &text);
+            });
+
+            // Expanding or collapsing a tree branch changes the flattened
+            // selection model. In LazyTree mode that also loads/drops rows
+            // that can match the active query, so refresh the search summary.
+            // Defer to an idle: the model's items-changed fires during the
+            // expansion splice, before the table finishes recounting matches.
+            // Capture a weak handle to avoid an Rc cycle with the model.
+            let table_for_items = table.downgrade();
+            let search_status_for_items = search_status.clone();
+            let refresh_pending = Rc::new(Cell::new(false));
+            table.selection().connect_items_changed(move |_, _, _, _| {
+                if refresh_pending.replace(true) {
+                    return;
+                }
+                let table_for_items = table_for_items.clone();
+                let search_status = search_status_for_items.clone();
+                let refresh_pending = Rc::clone(&refresh_pending);
+                glib::idle_add_local_once(move || {
+                    refresh_pending.set(false);
+                    if let Some(table) = table_for_items.upgrade() {
+                        update_search_summary(&search_status, &table);
+                    }
+                });
             });
 
             let status_for_ctx = status.clone();

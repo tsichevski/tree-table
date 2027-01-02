@@ -417,6 +417,20 @@ impl SearchState {
         false
     }
 
+    /// Re-evaluates search state after a tree branch expands or collapses.
+    ///
+    /// Lazy-tree branches load children only when expanded and drop them on
+    /// collapse, so both the cached subtree visibility and the direct match
+    /// count can change even though the root store itself did not mutate.
+    pub(crate) fn refresh_after_structure_change(self: &Rc<Self>) {
+        if self.is_empty() {
+            return;
+        }
+        self.subtree_cache.borrow_mut().clear();
+        self.update_match_count();
+        self.notify_filters();
+    }
+
     /// Recomputes [`Self::match_count`] from the retained root model.
     pub(crate) fn update_match_count(self: &Rc<Self>) {
         let query = self.query.borrow().clone();

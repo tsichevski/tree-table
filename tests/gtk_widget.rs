@@ -2371,6 +2371,37 @@ fn test_lazy_tree_load_on_expand_and_drop_on_collapse() {
     );
 }
 
+fn test_lazy_tree_search_count_tracks_expansion() {
+    let root = gio::ListStore::new::<TestNode>();
+    root.append(&TestNode::with_id(1, "needle_branch", None));
+    root.append(&TestNode::with_id(2, "other", None));
+    let table = TreeTable::with_row_id(
+        root,
+        TableMode::LazyTree {
+            has_children: Box::new(|node: &TestNode| node.id() == 1),
+            load_children: Box::new(|_node: &TestNode| {
+                let store = gio::ListStore::new::<TestNode>();
+                store.append(&TestNode::with_id(10, "needle", None));
+                store.append(&TestNode::with_id(11, "haystack", None));
+                Some(store.upcast())
+            }),
+            search_children: None,
+        },
+        SelectionMode::Single,
+        make_specs(),
+        |node: &TestNode| node.id(),
+    );
+    table.set_search("needle");
+    drain_idle();
+    assert_eq!(table.search_match_count(), 1);
+    assert_eq!(table.toggle_row_id_expanded(&1), Some(true));
+    drain_idle();
+    assert_eq!(table.search_match_count(), 2);
+    assert_eq!(table.toggle_row_id_expanded(&1), Some(false));
+    drain_idle();
+    assert_eq!(table.search_match_count(), 1);
+}
+
 fn test_lazy_tree_remembers_nested_expansion_ids() {
     let load_calls = Rc::new(Cell::new(0usize));
     let child_refs = Rc::new(RefCell::new(Vec::<glib::WeakRef<TestNode>>::new()));
@@ -2697,6 +2728,7 @@ fn main() {
     test_context_menu_weak_handle_lets_table_drop();
     test_duplicate_column_ids_rejected_at_construction();
     test_lazy_tree_load_on_expand_and_drop_on_collapse();
+    test_lazy_tree_search_count_tracks_expansion();
     test_lazy_tree_remembers_nested_expansion_ids();
     test_lazy_flat_chunk_paging_and_eviction();
     test_lazy_flat_search_filters_virtual_rows();
